@@ -469,7 +469,7 @@ constexpr NSUInteger kMaxSamplerSlots = 16;
                     static int sPrivLogs = 0;
                     if (sPrivLogs < 4) {
                         ++sPrivLogs;
-                        autolog::log_line("CAM_SKIP", "vertex _mtl_u buffer uses MTLStorageModePrivate");
+                        metalrtx::autolog::log_line("CAM_SKIP", "vertex _mtl_u buffer uses MTLStorageModePrivate");
                     }
                 }
             }
