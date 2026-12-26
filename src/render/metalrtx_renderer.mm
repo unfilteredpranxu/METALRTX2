@@ -343,29 +343,55 @@ void run_postprocess(id<MTLDevice> device,
     }
     [blit endEncoding];
 
-    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
-    float exposureVal = [defaults objectForKey:@"metalrtx_exposure"] ? [defaults floatForKey:@"metalrtx_exposure"] : 1.0f;
-    float bloomVal = [defaults objectForKey:@"metalrtx_bloom_strength"] ? [defaults floatForKey:@"metalrtx_bloom_strength"] : 0.35f;
-    float satVal = [defaults objectForKey:@"metalrtx_saturation"] ? [defaults floatForKey:@"metalrtx_saturation"] : 1.12f;
-    float contrastVal = [defaults objectForKey:@"metalrtx_contrast"] ? [defaults floatForKey:@"metalrtx_contrast"] : 1.06f;
-    float vignetteVal = [defaults objectForKey:@"metalrtx_vignette"] ? [defaults floatForKey:@"metalrtx_vignette"] : 0.18f;
-    int32_t autoExp = ([defaults objectForKey:@"metalrtx_auto_exposure"] != nil)
-        ? ([defaults boolForKey:@"metalrtx_auto_exposure"] ? 1 : 0) : 1;
-    int32_t tonemapMode = ([defaults objectForKey:@"metalrtx_tonemap"] != nil)
-        ? static_cast<int32_t>([defaults integerForKey:@"metalrtx_tonemap"]) : 1;
+    // Cache NSUserDefaults look settings in memory and refresh only when changed
+    // (eliminates per-frame CFPrefsSearchListSource lookups seen in live iPad logs).
+    static struct CachedLook {
+        float exposure = 1.0f;
+        float bloom = 0.35f;
+        float saturation = 1.12f;
+        float contrast = 1.06f;
+        float vignette = 0.18f;
+        int32_t autoExp = 1;
+        int32_t tonemap = 1;
+        bool initialized = false;
+        bool dirty = true;
+    } sLook;
+    if (!sLook.initialized) {
+        sLook.initialized = true;
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSUserDefaultsDidChangeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification* /*note*/) {
+                        sLook.dirty = true;
+                    }];
+    }
+    if (sLook.dirty) {
+        sLook.dirty = false;
+        NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+        sLook.exposure = [defaults objectForKey:@"metalrtx_exposure"] ? [defaults floatForKey:@"metalrtx_exposure"] : 1.0f;
+        sLook.bloom = [defaults objectForKey:@"metalrtx_bloom_strength"] ? [defaults floatForKey:@"metalrtx_bloom_strength"] : 0.35f;
+        sLook.saturation = [defaults objectForKey:@"metalrtx_saturation"] ? [defaults floatForKey:@"metalrtx_saturation"] : 1.12f;
+        sLook.contrast = [defaults objectForKey:@"metalrtx_contrast"] ? [defaults floatForKey:@"metalrtx_contrast"] : 1.06f;
+        sLook.vignette = [defaults objectForKey:@"metalrtx_vignette"] ? [defaults floatForKey:@"metalrtx_vignette"] : 0.18f;
+        sLook.autoExp = ([defaults objectForKey:@"metalrtx_auto_exposure"] != nil)
+            ? ([defaults boolForKey:@"metalrtx_auto_exposure"] ? 1 : 0) : 1;
+        sLook.tonemap = ([defaults objectForKey:@"metalrtx_tonemap"] != nil)
+            ? static_cast<int32_t>([defaults integerForKey:@"metalrtx_tonemap"]) : 1;
+    }
 
     PostLook look{};
     look.tint[0] = 1.0f; look.tint[1] = 1.0f; look.tint[2] = 1.0f;
-    look.exposure = (exposureVal > 0.0f) ? exposureVal : 1.0f;
+    look.exposure = (sLook.exposure > 0.0f) ? sLook.exposure : 1.0f;
     look.exposure_compensation = 1.0f;
     look.hdr_strength = 0.25f;
-    look.saturation = satVal;
-    look.contrast = contrastVal;
-    look.vignette = vignetteVal;
-    look.bloom_intensity = bloomVal;
+    look.saturation = sLook.saturation;
+    look.contrast = sLook.contrast;
+    look.vignette = sLook.vignette;
+    look.bloom_intensity = sLook.bloom;
     look.bloom_threshold = 0.72f;
-    look.tonemap = tonemapMode; // 0=Reinhard, 1=ACES, 2=AgX, 3=PBR Neutral
-    look.auto_exposure = autoExp;
+    look.tonemap = sLook.tonemap; // 0=Reinhard, 1=ACES, 2=AgX, 3=PBR Neutral
+    look.auto_exposure = sLook.autoExp;
     look.srgb = 0;
 
     PostAdapt adapt{ 0.22f, 0.08f, 0.5f, 2.2f };

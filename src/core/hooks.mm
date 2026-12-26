@@ -1,3 +1,4 @@
+#include "metalrtx/auto_logger.hpp"
 #include "metalrtx/hooks.hpp"
 #include "metalrtx/metalrtx_encoder.hpp"
 #include "metalrtx/metalrtx_renderer.hpp"
@@ -156,6 +157,8 @@ void run_will_present(id cmdBuf, id<MTLDrawable> drawable) {
     if (!tex) return;
 
     try {
+        static uint64_t sFrameIndex = 0;
+        ++sFrameIndex;
         auto stats = game::frame_draw_ledger().finish_frame();
         metalrtx_iris::FrameInputs inputs{};
         metalrtx_windows::mat4_identity(inputs.model_view);
@@ -165,6 +168,15 @@ void run_will_present(id cmdBuf, id<MTLDrawable> drawable) {
         inputs.view_width = static_cast<float>(tex.width);
         inputs.view_height = static_cast<float>(tex.height);
         inputs.rain_strength = stats.saw_weather ? 1.0f : 0.0f;
+        NSString* stStr = java_pack_status();
+        autolog::maybe_dump_frame_stats(
+            sFrameIndex,
+            static_cast<uint32_t>(tex.width),
+            static_cast<uint32_t>(tex.height),
+            static_cast<uint32_t>(tex.pixelFormat),
+            stats,
+            stStr.UTF8String ? stStr.UTF8String : "",
+            1.0f, 0.35f, 1.12f, 1.06f, 0.18f);
         renderer::MetalRenderer::shared().execute_frame_passes(
             static_cast<id<MTLCommandBuffer>>(cmdBuf), tex, inputs);
     } catch (...) {

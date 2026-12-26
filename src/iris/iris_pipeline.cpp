@@ -24,11 +24,18 @@ bool IrisFiles::read_file(const std::string& rel_path, std::string& out) const {
         return true;
     }
     if (norm.compare(0, 8, "shaders/") == 0) {
-        it = files.find(norm.substr(8));
+        norm = norm.substr(8);
+        it = files.find(norm);
         if (it != files.end()) {
             out = it->second;
             return true;
         }
+    }
+    // Modern Iris packs (BSL, Complementary, Photon, SEUS) store stages under world0/ (Overworld).
+    it = files.find("world0/" + norm);
+    if (it != files.end()) {
+        out = it->second;
+        return true;
     }
     return false;
 }

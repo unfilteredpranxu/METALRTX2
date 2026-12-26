@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#include "metalrtx/auto_logger.hpp"
 #include "metalrtx/modules.hpp"
 #include "metalrtx/iris_pipeline.hpp"
 #include "metalrtx/iris_gles.hpp"
@@ -152,6 +153,7 @@ void java_packs_install() {
 
                 if (!loaded) {
                     set_status(nameStr + ": failed (" + (err.empty() ? "unreadable" : err) + ")");
+                    autolog::log_line("PACK", "FAIL " + nameStr + ": " + err);
 #ifdef METALRTX_ENABLE_LOGGING
                     os_log_error(metalrtx::log(), "Failed loading Iris pack: %{public}s (%{public}s)",
                                  pathStr.c_str(), err.c_str());
@@ -161,6 +163,14 @@ void java_packs_install() {
 
                 auto plan = metalrtx_iris::plan_pipeline(files);
                 if (gLoadGen.load() != myGen) return;
+
+                autolog::log_line("PACK", "OK " + nameStr +
+                                  " entries=" + std::to_string(files.files.size()) +
+                                  " props=" + std::to_string(files.shaders_properties.entries().size()) +
+                                  " stages=" + std::to_string(plan.stages.size()));
+                for (const auto& st : plan.stages) {
+                    autolog::log_line("STAGE", "planned: " + st.name + (st.enabled ? " (enabled)" : " (disabled)"));
+                }
 
                 {
                     std::lock_guard<std::mutex> lock(gPackMutex);
