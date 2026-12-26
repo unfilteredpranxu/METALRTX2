@@ -5,6 +5,12 @@
 
 namespace metalrtx::game {
 const char kFactsKey = 0;
+
+FrameDrawLedger& frame_draw_ledger() {
+    static FrameDrawLedger instance;
+    return instance;
+}
+
 } // namespace metalrtx::game
 
 @implementation MetalRTXFacts
@@ -322,6 +328,47 @@ constexpr NSUInteger kMaxSamplerSlots = 16;
 
 - (void)draw:(const metalrtx::game::GameDraw&)draw {
     if (!_realEncoder) return;
+
+    metalrtx::game::DrawValidationInput vi{};
+    vi.count = static_cast<uint64_t>(draw.count);
+    vi.instance_count = static_cast<uint64_t>(draw.instanceCount);
+    vi.indexed = (draw.indexBuffer != nil);
+    vi.has_index_buffer = (draw.indexBuffer != nil);
+    vi.index_buffer_length = draw.indexBuffer ? static_cast<uint64_t>(draw.indexBuffer.length) : 0;
+    vi.index_buffer_offset = static_cast<uint64_t>(draw.indexBufferOffset);
+    vi.index_stride = draw.indexIsUInt32 ? 4u : 2u;
+    vi.has_vertex_buffer0 = YES; // inline vertexBytes or bound slot may carry vertex stream
+
+    if (metalrtx::game::validate_draw_call(vi) != metalrtx::game::DrawValidationStatus::Ok) {
+        metalrtx::game::CapturedDrawMeta rejected{};
+        rejected.vertex_or_index_count = 0;
+        metalrtx::game::frame_draw_ledger().record(rejected, false);
+        return;
+    }
+
+    if (_currentFacts) {
+        auto bucket = metalrtx::game::classify_draw_bucket(
+            _currentFacts.isTerrain == YES,
+            _currentFacts.isWater == YES,
+            _currentFacts.isWeather == YES,
+            _currentFacts.isSky == YES,
+            _currentFacts.isHand == YES,
+            _currentFacts.isEntity == YES,
+            _currentFacts.bedrockFlags,
+            true,
+            _currentFacts.isWater == YES);
+        metalrtx::game::CapturedDrawMeta meta{};
+        meta.bucket = bucket;
+        meta.vertex_or_index_count = static_cast<uint32_t>(std::min<NSUInteger>(draw.count, UINT32_MAX));
+        meta.instance_count = static_cast<uint32_t>(std::min<NSUInteger>(draw.instanceCount, UINT32_MAX));
+        meta.indexed = (draw.indexBuffer != nil);
+        meta.primary_texture_slot = static_cast<int32_t>(_currentFacts.primaryTextureIndex);
+        NSString* lbl = _currentFacts.label;
+        bool isEndSky = (bucket == metalrtx::game::DrawBucket::Sky) && lbl &&
+                        [[lbl lowercaseString] containsString:@"end_sky"];
+        metalrtx::game::frame_draw_ledger().record(meta, isEndSky);
+    }
+
     if (draw.indexBuffer) {
         MTLIndexType idxType = draw.indexIsUInt32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
         [_realEncoder drawIndexedPrimitives:draw.primitiveType
@@ -333,8 +380,10 @@ constexpr NSUInteger kMaxSamplerSlots = 16;
                                  baseVertex:draw.baseVertexOrStart
                                baseInstance:draw.baseInstance];
     } else {
+        NSUInteger start = (draw.baseVertexOrStart >= 0)
+            ? static_cast<NSUInteger>(draw.baseVertexOrStart) : 0;
         [_realEncoder drawPrimitives:draw.primitiveType
-                         vertexStart:static_cast<NSUInteger>(draw.baseVertexOrStart)
+                         vertexStart:start
                          vertexCount:draw.count
                        instanceCount:draw.instanceCount
                         baseInstance:draw.baseInstance];

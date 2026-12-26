@@ -27,8 +27,13 @@ static void metalrtx_start(void) {
         (void)info;
 #endif
         metalrtx::settings_load();        // 0x000436f0
-        metalrtx::java_packs_install();   // 0x00014abc
         metalrtx::frame_hooks_install();  // 0x00008244
         metalrtx::menu_install();         // 0x0003c8c4
+        // Load shader pack off the main/constructor thread to avoid iOS launch watchdog kills.
+        dispatch_async(dispatch_queue_create("dev.metalrtx.packloader", DISPATCH_QUEUE_SERIAL), ^{
+            @autoreleasepool {
+                metalrtx::java_packs_install();
+            }
+        });
     }
 }

@@ -1,6 +1,7 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "metalrtx/draw_capture.hpp"
 #include <array>
 #include <cstdint>
 
@@ -28,6 +29,9 @@ struct BufferSlot {
 /// Associated-object key used by setRenderPipelineState: to retrieve MetalRTXFacts.
 extern const char kFactsKey;
 
+/// Shared bounded per-frame draw ledger populated by MetalRTXEncoder.
+FrameDrawLedger& frame_draw_ledger();
+
 /// Swizzles MTLDevice newLibraryWithSource:* to capture shader sources for classification.
 void shader_texts_hook(id<MTLDevice> device);
 
@@ -47,6 +51,7 @@ void tag_pipeline_state(id<MTLRenderPipelineState> pso,
 @property (nonatomic, assign) BOOL isWeather;
 @property (nonatomic, assign) BOOL isHand;
 @property (nonatomic, assign) BOOL isEntity;
+@property (nonatomic, assign) uint32_t bedrockFlags;
 @property (nonatomic, assign) NSInteger primaryTextureIndex;
 @end
 

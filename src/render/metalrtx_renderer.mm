@@ -2,6 +2,7 @@
 #include "metalrtx/cache_key.hpp"
 #include "metalrtx/glsl_preprocessor.hpp"
 #include "metalrtx/iris_translate.hpp"
+#include "metalrtx/metal_translator.hpp"
 #include "metalrtx/modules.hpp"
 #import <os/log.h>
 #include <cstring>
@@ -314,7 +315,10 @@ void ensure_postprocess(id<MTLDevice> device, NSUInteger w, NSUInteger h, MTLPix
 void run_postprocess(id<MTLDevice> device,
                      id<MTLCommandBuffer> cmd,
                      id<MTLTexture> drawableTex) {
-    if (!drawableTex || drawableTex.textureType != MTLTextureType2D ||
+    if (!device || !cmd || !drawableTex ||
+        drawableTex.width == 0 || drawableTex.height == 0 ||
+        drawableTex.pixelFormat == MTLPixelFormatInvalid ||
+        drawableTex.textureType != MTLTextureType2D ||
         drawableTex.sampleCount != 1 || drawableTex.framebufferOnly) {
         return;
     }
@@ -638,21 +642,52 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
         const auto* spec = gles_.plan().find_stage(pass.stage_name);
         if (!spec || spec->fragment_source.empty()) continue;
 
-        // Cache translated MSL per stage so glslang + SPIRV-Cross never run per frame.
+        // Cache translated MSL in memory + atomic disk cache so glslang/SPIRV-Cross
+        // never re-run per frame or on repeat launches.
         std::string msl_source;
         auto cached_it = translated_msl_cache_.find(spec->name);
         if (cached_it != translated_msl_cache_.end()) {
             msl_source = cached_it->second;
         } else {
-            metalrtx_iris::GlslPreprocessor pp;
-            metalrtx_iris::TranslatedShader frag;
-            std::string err;
-            if (metalrtx_iris::translate_iris_shader(
-                    spec->fragment_source,
-                    metalrtx_iris::ShaderStage::Fragment,
-                    spec->name + ".fsh",
-                    pp, frag, err) && frag.used_spirv_cross) {
-                msl_source = frag.metal_msl_source;
+            metalrtx_iris::CacheKeyBuilder disk_ck;
+            disk_ck.update_string(spec->name);
+            disk_ck.update_string(spec->fragment_source);
+            std::string disk_key = disk_ck.hex();
+            NSArray<NSString*>* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+            std::string prog_dir;
+            if (caches.count > 0) {
+                NSString* dir = [[caches.firstObject stringByAppendingPathComponent:@"MetalRTX"]
+                                 stringByAppendingPathComponent:@"programs"];
+                [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+                if (dir.UTF8String) prog_dir = dir.UTF8String;
+            }
+
+            metalrtx_iris::CachedMetalProgram restored;
+            if (!prog_dir.empty() && metalrtx_iris::metal_restore_program(prog_dir, disk_key, restored) &&
+                !restored.stages.empty()) {
+                msl_source = restored.stages[0].msl_source;
+            } else {
+                try {
+                    metalrtx_iris::GlslPreprocessor pp;
+                    metalrtx_iris::TranslatedShader frag;
+                    std::string err;
+                    if (metalrtx_iris::translate_iris_shader(
+                            spec->fragment_source,
+                            metalrtx_iris::ShaderStage::Fragment,
+                            spec->name + ".fsh",
+                            pp, frag, err) && frag.used_spirv_cross) {
+                        msl_source = metalrtx_iris::metal_share_samplers(frag.metal_msl_source, 16);
+                        if (!prog_dir.empty() && !msl_source.empty()) {
+                            metalrtx_iris::CachedMetalProgram save_prog;
+                            save_prog.key = disk_key;
+                            save_prog.stages.push_back({ "main0", msl_source, {} });
+                            std::string serr;
+                            metalrtx_iris::metal_save_program(prog_dir, save_prog, serr);
+                        }
+                    }
+                } catch (...) {
+                    msl_source.clear();
+                }
             }
             translated_msl_cache_[spec->name] = msl_source;
         }

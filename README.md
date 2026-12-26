@@ -2,17 +2,17 @@
 
 **License:** MIT (see [LICENSE](LICENSE))
 
-iOS ARM64 (`minos 15.0`) **Iris-compatible shader pack loader, zero-regex GLSL translator, Bedrock frame/material classifier, 6-pass `postprocess.metal` pipeline, Metal render-encoder proxy, and Material 3 UIKit overlay** (note: despite the name, there is **no hardware ray tracing** code in this repository).
+iOS ARM64 (`minos 15.0`) **Iris-compatible shader pack loader, zero-regex GLSL translator with `std140` packer & 16-sampler sharing, Bedrock frame/material classifier, bounded validated draw ledger, 6-pass `postprocess.metal` pipeline, Metal render-encoder proxy, and Material 3 UIKit overlay** (note: despite the name, there is **no hardware ray tracing** code in this repository).
 
 ## Honest Current Status
 
 | Layer | Status |
 |---|---|
-| **Pure C++17 core & Iris engine (13 modules)** (`pack_math`, `shader_options`, `cache_key`, `zip_reader`, `glsl_preprocessor`, `iris_directives`, `rain_fix`, `atlas_classifier`, `bedrock_frame`, `iris_pipeline`, `iris_translate`, `iris_gles`, `debug_save`) | Zero `std::regex` in hot paths; compiles cleanly with `-Wall -Wextra -Wpedantic -Werror` and passes unit tests (`tests/test_core.cpp`). Includes fixed rain shader (`floor()` cell/cam split, clamped fade, `[-64, +320]` span, `fract()` scroll), RGBA8 atlas tile/water classifier, 16-block chunk-wrapped camera tracking, Nether/End/underwater detection, and exact Bedrock RenderDragon uniform/sampler classification. |
-| **Upstream shader compiler bridge** (`glslang` → SPIR-V → `SPIRV-Cross` MSL) | Enabled by default in GitHub Actions CI (`-DMETALRTX_FETCH_UPSTREAM_SHADERS=ON`); produces ~6.4 MB arm64 `MetalRTX.dylib` linking the same Apple system frameworks as standard Metal tweaks. |
-| **Material 3 UIKit overlay** (`MetalRTXWindow`, `MetalRTXFpsCapsule`, `MetalRTXTabs`, `MetalRTXContent`, `MetalRTXSlider`, `MetalRTXSwitch`, `MetalRTXMenu`) | Wired and visible in `MetalRTXMenu::viewDidLoad`; all 16 ObjC classes uniquely implemented. Pack taps resolve against `Documents/MetalRTX/packs/` and immediately call `java_packs_install()`. Live sliders write `metalrtx_shadow_distance`, `metalrtx_exposure`, `metalrtx_bloom_strength`, `metalrtx_saturation`, `metalrtx_contrast`, `metalrtx_vignette`, and `metalrtx_auto_exposure`. |
-| **Metal GPU renderer & live hooks** (`hooks.mm`, `shader_classifier.mm`, `MetalRTXEncoder`, `MetalRenderer`) | Sets `CAMetalLayer.framebufferOnly = NO`, guards non-2D/MSAA/framebuffer-only drawables, hooks all 3 `presentDrawable:*` selectors (incl. ProMotion `atTime:`/`afterMinimumDuration:`), captures `MTLRenderPipelineReflection` bindings (iOS 16+ `fragmentBindings`/`vertexBindings` with legacy fallback), caches translated MSL per stage, persists pipelines via `MTLBinaryArchive` (`Caches/MetalRTX/pipeline_cache.metallib`), and runs the 6-pass `postprocess.metal` pipeline (skipping bloom when intensity ≤ `0.001`). |
-| **Remaining host-specific work** | Reconstructing live Bedrock draw-call replacement/re-encoding (`world_drawn`, `keep_draw`, `mob_program`, `held_item`, chunk/entity vertex decoders, and full `iris_gles_run` pass execution), geometry-shader (`.gsh`) fallbacks, and real iOS device runtime verification inside Minecraft Bedrock Edition. |
+| **Pure C++17 core & Iris engine (16 modules)** (`pack_math`, `shader_options`, `cache_key`, `zip_reader`, `glsl_preprocessor`, `iris_directives`, `rain_fix`, `atlas_classifier`, `bedrock_frame`, `metal_translator`, `draw_capture`, `pack_options_ui`, `iris_pipeline`, `iris_translate`, `iris_gles`, `debug_save`) | Zero `std::regex`; compiles cleanly with `-Wall -Wextra -Wpedantic -Werror` and passes unit tests (`tests/test_core.cpp`). Includes fixed rain shader (`floor()` split, clamped fade, `[-64, +320]` span, `fract()` scroll), RGBA8 atlas classifier, 16-block chunk-wrapped camera tracker, Nether/End/underwater detection, loose-uniform `MLPlainUniforms` `std140` packer, iOS 16-sampler sharing, FNV-1a checksummed atomic program cache, bounded validated draw ledger, and `PackOptionsModel` (`§`-code stripping + `java.apply`). |
+| **Upstream shader compiler bridge** (`glslang` → SPIR-V → `SPIRV-Cross` MSL) | Enabled by default in GitHub Actions CI (`-DMETALRTX_FETCH_UPSTREAM_SHADERS=ON`); produces a ~6.1 MB arm64 `MetalRTX.dylib` linking the same Apple system frameworks as standard Metal tweaks. |
+| **Material 3 UIKit overlay** (`MetalRTXWindow`, `MetalRTXFpsCapsule`, `MetalRTXTabs`, `MetalRTXContent`, `MetalRTXSlider`, `MetalRTXSwitch`, `MetalRTXMenu`) | All 16 ObjC classes match the original `__objc_classlist`/`__objc_data` footprint. Pack browser shows live async status (`loading...` / `running` / `failed`), resolves filenames against `Documents/MetalRTX/packs/`, renders `Pack Options` toggles + `Apply Pack Options`, and drives live grading/bloom/exposure/shadow sliders. |
+| **Crash-safety & Metal hooks** (`entry.mm`, `hooks.mm`, `shader_classifier.mm`, `MetalRTXEncoder`, `MetalRenderer`) | Pack loading runs asynchronously off the constructor thread (prevents iOS launch watchdog `0x8badf00d`). RAII re-entry guard + `try/catch (...)` boundaries prevent C++ exceptions from unwinding into Metal/UIKit. `MetalRTXEncoder` validates every draw (`count`, `instanceCount`, index buffer bounds) before forwarding and caps `FrameDrawLedger` at 16,384 entries without retaining Metal buffers across frames. `CAMetalLayer.framebufferOnly = NO`, ProMotion `presentDrawable:*` hooks, iOS 16+ `MTLBinding` reflection, `MTLBinaryArchive`, and checksummed disk MSL cache are wired. |
+| **Remaining gap to original 8.37 MB `.dylib`** | Real-device Minecraft Bedrock testing, plus the ~1.15 MB `__text` delta consisting of full Bedrock draw-call replacement/re-encoding (`world_drawn`, `keep_draw`, `mob_program`, `held_item`, chunk/entity vertex decoders, and full multi-pass `iris_gles_run` geometry replay) and unstripped symbol data. This repository never pads binary size artificially. |
 
 ## Project Layout
 
@@ -23,9 +23,9 @@ MetalRTX/
 ├── include/metalrtx/                  # Public C++17 / Objective-C++ headers
 ├── src/
 │   ├── core/                          # entry.mm, hooks.mm, settings.mm, pack_math.cpp, shader_options.cpp, cache_key.cpp
-│   ├── iris/                          # zip_reader.cpp, glsl_preprocessor.cpp, iris_directives.cpp, rain_fix.cpp,
-│   │                                  # atlas_classifier.cpp, bedrock_frame.cpp, iris_pipeline.cpp, iris_translate.cpp,
-│   │                                  # iris_gles.cpp, debug_save.cpp
+│   ├── iris/                          # zip_reader, glsl_preprocessor, iris_directives, rain_fix, atlas_classifier,
+│   │                                  # bedrock_frame, metal_translator, draw_capture, pack_options_ui,
+│   │                                  # iris_pipeline, iris_translate, iris_gles, debug_save
 │   ├── render/                        # shader_classifier.mm, metalrtx_encoder.mm, metalrtx_renderer.mm, java_packs.mm
 │   ├── ui/                            # theme.mm, metalrtx_window.mm, metalrtx_fps_capsule.mm, metalrtx_controls.mm,
 │   │                                  # metalrtx_content.mm, metalrtx_menu.mm

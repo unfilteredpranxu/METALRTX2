@@ -83,6 +83,7 @@ void classify_reflection(MTLRenderPipelineReflection* reflection, MetalRTXFacts*
         if (!utf8) return;
         std::string sym(utf8);
         uint32_t flags = metalrtx_iris::classify_bedrock_symbol(sym);
+        facts.bedrockFlags |= flags;
         if (flags & metalrtx_iris::BedrockFlagWeather) facts.isWeather = YES;
         if (flags & metalrtx_iris::BedrockFlagSky) facts.isSky = YES;
         if (flags & metalrtx_iris::BedrockFlagEntity) facts.isEntity = YES;

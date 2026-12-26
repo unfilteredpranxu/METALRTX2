@@ -80,6 +80,10 @@ NSArray<NSString*>* list_installed_packs();
     UILabel* header = metalrtx::theme::text(@"Shader Packs", metalrtx::theme::Type::Title);
     [_stack addArrangedSubview:header];
 
+    UILabel* statusLbl = metalrtx::theme::text(metalrtx::java_pack_status(), metalrtx::theme::Type::Caption);
+    statusLbl.numberOfLines = 0;
+    [_stack addArrangedSubview:statusLbl];
+
     NSArray<NSString*>* packs = metalrtx::list_installed_packs();
     if (packs.count == 0) {
         UILabel* empty = metalrtx::theme::text(
@@ -124,6 +128,56 @@ NSArray<NSString*>* list_installed_packs();
             [strongSelf showPacks];
         }];
         [_stack addArrangedSubview:btn];
+    }
+
+    // Live pack options section (populated when a loaded pack exposes shaders.properties)
+    NSArray<NSString*>* optLines = metalrtx::java_pack_option_lines();
+    if (optLines.count > 0) {
+        [_stack addArrangedSubview:metalrtx::theme::text(@"Pack Options", metalrtx::theme::Type::Title)];
+        NSUInteger limit = MIN(optLines.count, (NSUInteger)32);
+        for (NSUInteger i = 0; i < limit; ++i) {
+            NSArray<NSString*>* parts = [optLines[i] componentsSeparatedByString:@"|"];
+            if (parts.count < 6) continue;
+            NSString* optId = parts[0];
+            NSString* label = parts[1];
+            NSString* kind = parts[2];
+            if ([kind isEqualToString:@"toggle"]) {
+                UIStackView* optRow = [[UIStackView alloc] init];
+                optRow.axis = UILayoutConstraintAxisHorizontal;
+                optRow.alignment = UIStackViewAlignmentCenter;
+                [optRow addArrangedSubview:metalrtx::theme::text(label, metalrtx::theme::Type::Caption)];
+                MetalRTXSwitch* sw = [[MetalRTXSwitch alloc] initWithFrame:CGRectZero];
+                sw.on = ([parts[3] integerValue] != 0);
+                [sw setChangeHandler:^(BOOL on) {
+                    metalrtx::java_pack_set_option(optId, on ? 1.0f : 0.0f);
+                }];
+                [optRow addArrangedSubview:sw];
+                [_stack addArrangedSubview:optRow];
+            }
+        }
+        MetalRTXPressable* applyBtn = [[MetalRTXPressable alloc] initWithFrame:CGRectZero];
+        applyBtn.backgroundColor = metalrtx::theme::primary_container();
+        applyBtn.layer.cornerRadius = 12.0;
+        UILabel* applyLbl = metalrtx::theme::text(@"Apply Pack Options", metalrtx::theme::Type::Body);
+        applyLbl.textColor = metalrtx::theme::on_primary_container();
+        applyLbl.textAlignment = NSTextAlignmentCenter;
+        applyLbl.translatesAutoresizingMaskIntoConstraints = NO;
+        applyLbl.userInteractionEnabled = NO;
+        [applyBtn addSubview:applyLbl];
+        [NSLayoutConstraint activateConstraints:@[
+            [applyLbl.topAnchor constraintEqualToAnchor:applyBtn.topAnchor constant:10.0],
+            [applyLbl.bottomAnchor constraintEqualToAnchor:applyBtn.bottomAnchor constant:-10.0],
+            [applyLbl.leadingAnchor constraintEqualToAnchor:applyBtn.leadingAnchor constant:12.0],
+            [applyLbl.trailingAnchor constraintEqualToAnchor:applyBtn.trailingAnchor constant:-12.0],
+        ]];
+        __weak typeof(self) weakApply = self;
+        [applyBtn setTapHandler:^{
+            __strong typeof(weakApply) strongApply = weakApply;
+            if (!strongApply) return;
+            metalrtx::java_pack_set_option(@"java.apply", 1.0f);
+            [strongApply showPacks];
+        }];
+        [_stack addArrangedSubview:applyBtn];
     }
 }
 

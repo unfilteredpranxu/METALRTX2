@@ -145,16 +145,32 @@ void run_will_present(id cmdBuf, id<MTLDrawable> drawable) {
     if (![drawable conformsToProtocol:@protocol(CAMetalDrawable)]) return;
     if (tInsideMetalRTX || ![cmdBuf conformsToProtocol:@protocol(MTLCommandBuffer)]) return;
 
+    struct ReentryGuard {
+        bool& flag;
+        explicit ReentryGuard(bool& f) : flag(f) { flag = true; }
+        ~ReentryGuard() { flag = false; }
+    } guard(tInsideMetalRTX);
+
     id<CAMetalDrawable> metalDrawable = static_cast<id<CAMetalDrawable>>(drawable);
-    tInsideMetalRTX = true;
-    metalrtx_iris::FrameInputs inputs{};
-    metalrtx_windows::mat4_identity(inputs.model_view);
-    metalrtx_windows::mat4_identity(inputs.projection);
-    metalrtx_windows::mat4_identity(inputs.shadow_model_view);
-    metalrtx_windows::mat4_identity(inputs.shadow_projection);
-    renderer::MetalRenderer::shared().execute_frame_passes(
-        static_cast<id<MTLCommandBuffer>>(cmdBuf), metalDrawable.texture, inputs);
-    tInsideMetalRTX = false;
+    id<MTLTexture> tex = metalDrawable.texture;
+    if (!tex) return;
+
+    try {
+        auto stats = game::frame_draw_ledger().finish_frame();
+        metalrtx_iris::FrameInputs inputs{};
+        metalrtx_windows::mat4_identity(inputs.model_view);
+        metalrtx_windows::mat4_identity(inputs.projection);
+        metalrtx_windows::mat4_identity(inputs.shadow_model_view);
+        metalrtx_windows::mat4_identity(inputs.shadow_projection);
+        inputs.view_width = static_cast<float>(tex.width);
+        inputs.view_height = static_cast<float>(tex.height);
+        inputs.rain_strength = stats.saw_weather ? 1.0f : 0.0f;
+        renderer::MetalRenderer::shared().execute_frame_passes(
+            static_cast<id<MTLCommandBuffer>>(cmdBuf), tex, inputs);
+    } catch (...) {
+        // Never allow C++ exceptions to unwind into Metal / UIKit frame hooks.
+    }
+    game::frame_draw_ledger().begin_frame();
 }
 
 void hooked_present_drawable(id self, SEL _cmd, id<MTLDrawable> drawable) {

@@ -1,4 +1,5 @@
 #include "metalrtx/iris_translate.hpp"
+#include "metalrtx/metal_translator.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -451,8 +452,13 @@ bool translate_iris_shader(const std::string& raw_source,
     if (stage == ShaderStage::Vertex) lang = EShLangVertex;
     else if (stage == ShaderStage::Compute) lang = EShLangCompute;
 
+    // Pack loose scalar/vector/matrix uniforms into std140 MLPlainUniforms block
+    // so glslang (Vulkan/SPIR-V target) compiles real-world Iris shaders cleanly.
+    auto packed = pack_loose_uniforms_to_std140(out_shader.glsl_es_source, 1);
+    const std::string& glsl_for_spv = packed.modified ? packed.rewritten_glsl : out_shader.glsl_es_source;
+
     glslang::TShader shader(lang);
-    const char* src_ptr = out_shader.glsl_es_source.c_str();
+    const char* src_ptr = glsl_for_spv.c_str();
     shader.setStrings(&src_ptr, 1);
     shader.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientVulkan, 100);
     shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
@@ -479,7 +485,8 @@ bool translate_iris_shader(const std::string& raw_source,
     opts.platform = spirv_cross::CompilerMSL::Options::iOS;
     opts.set_msl_version(2, 4);
     msl_compiler.set_msl_options(opts);
-    out_shader.metal_msl_source = msl_compiler.compile();
+    // Keep shader within iOS Metal's 16-sampler hardware limit per stage.
+    out_shader.metal_msl_source = metal_share_samplers(msl_compiler.compile(), 16);
     out_shader.used_spirv_cross = true;
 #endif
 

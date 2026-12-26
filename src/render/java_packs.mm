@@ -3,15 +3,33 @@
 #include "metalrtx/iris_pipeline.hpp"
 #include "metalrtx/iris_gles.hpp"
 #include "metalrtx/metalrtx_renderer.hpp"
+#include "metalrtx/pack_options_ui.hpp"
+#include <atomic>
+#include <mutex>
 #include <os/log.h>
 #include <string>
 
 namespace metalrtx {
 
 namespace {
+std::mutex gPackMutex;
 std::string gActivePackPath;
+std::string gPackStatus = "No pack selected (postprocess active)";
+std::atomic<uint64_t> gLoadGen{0};
 metalrtx_iris::IrisGles gRuntime;
+metalrtx_pack::PackOptionsModel gOptionsModel;
 NSString* const kJavaPackKey = @"metalrtx_java_pack";
+
+dispatch_queue_t pack_loader_queue() {
+    static dispatch_queue_t q = dispatch_queue_create("dev.metalrtx.packloader", DISPATCH_QUEUE_SERIAL);
+    return q;
+}
+
+void set_status(const std::string& s) {
+    std::lock_guard<std::mutex> lock(gPackMutex);
+    gPackStatus = s;
+}
+
 } // namespace
 
 /// Scans Documents/MetalRTX/packs/ for available shader packs (directories or .zip).
@@ -38,20 +56,61 @@ NSArray<NSString*>* list_installed_packs() {
     return [out sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
 }
 
-/// Loads saved shader pack selection from NSUserDefaults key "metalrtx_java_pack".
+NSString* java_pack_status() {
+    std::lock_guard<std::mutex> lock(gPackMutex);
+    return [NSString stringWithUTF8String:gPackStatus.c_str()] ?: @"Idle";
+}
+
+NSArray<NSString*>* java_pack_option_lines() {
+    std::lock_guard<std::mutex> lock(gPackMutex);
+    auto lines = gOptionsModel.schema_lines();
+    NSMutableArray<NSString*>* arr = [NSMutableArray arrayWithCapacity:lines.size()];
+    for (const auto& line : lines) {
+        NSString* s = [NSString stringWithUTF8String:line.c_str()];
+        if (s) [arr addObject:s];
+    }
+    return arr;
+}
+
+BOOL java_pack_set_option(NSString* optionId, float value) {
+    if (!optionId) return NO;
+    const char* utf8 = optionId.UTF8String;
+    if (!utf8) return NO;
+    bool ok = false;
+    bool shouldReload = false;
+    {
+        std::lock_guard<std::mutex> lock(gPackMutex);
+        ok = gOptionsModel.set_by_id(utf8, value);
+        if (ok && gOptionsModel.consume_apply_request()) {
+            shouldReload = true;
+        }
+    }
+    if (shouldReload) {
+        java_packs_install();
+    }
+    return ok ? YES : NO;
+}
+
+/// Loads saved shader pack selection asynchronously and crash-safely.
 /// Relative filenames (stored by the pack browser UI) are resolved against
 /// Documents/MetalRTX/packs/.
 void java_packs_install() {
     NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
     NSString* saved = [defaults stringForKey:kJavaPackKey];
+    const uint64_t myGen = ++gLoadGen;
+
     if (saved.length == 0) {
+        std::lock_guard<std::mutex> lock(gPackMutex);
         gActivePackPath.clear();
+        gOptionsModel.clear();
+        gPackStatus = "No pack selected (postprocess active)";
         metalrtx_iris::IrisPipelinePlan empty_plan;
         gRuntime.configure(empty_plan);
         renderer::MetalRenderer::shared().configure_plan(empty_plan);
         return;
     }
 
+    NSString* displayName = [saved lastPathComponent] ?: saved;
     NSString* resolved = saved;
     if (![saved isAbsolutePath]) {
         NSArray<NSString*>* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
@@ -61,32 +120,62 @@ void java_packs_install() {
             resolved = [packDir stringByAppendingPathComponent:saved];
         }
     }
-    gActivePackPath = resolved.UTF8String;
 
-    metalrtx_iris::IrisFiles files;
-    std::string err;
-    bool loaded = false;
-    NSString* lower = [resolved lowercaseString];
-    if ([lower hasSuffix:@".zip"]) {
-        loaded = metalrtx_iris::load_iris_pack_zip(gActivePackPath, files, err);
-    } else {
-        loaded = metalrtx_iris::load_iris_pack_directory(gActivePackPath, files, err);
+    std::string pathStr = resolved.UTF8String ? resolved.UTF8String : "";
+    std::string nameStr = displayName.UTF8String ? displayName.UTF8String : "pack";
+    if (pathStr.empty()) {
+        set_status(nameStr + ": invalid path");
+        return;
     }
-    if (loaded) {
-        auto plan = metalrtx_iris::plan_pipeline(files);
-        gRuntime.uniforms().set_properties(files.shaders_properties);
-        gRuntime.configure(plan);
-        renderer::MetalRenderer::shared().configure_plan(plan);
+
+    set_status(nameStr + ": loading...");
+
+    dispatch_async(pack_loader_queue(), ^{
+        @autoreleasepool {
+            if (gLoadGen.load() != myGen) return;
+            try {
+                metalrtx_iris::IrisFiles files;
+                std::string err;
+                bool isZip = (pathStr.size() >= 4 &&
+                              (pathStr.compare(pathStr.size() - 4, 4, ".zip") == 0 ||
+                               pathStr.compare(pathStr.size() - 4, 4, ".ZIP") == 0));
+                bool loaded = isZip
+                    ? metalrtx_iris::load_iris_pack_zip(pathStr, files, err)
+                    : metalrtx_iris::load_iris_pack_directory(pathStr, files, err);
+                if (gLoadGen.load() != myGen) return;
+
+                if (!loaded) {
+                    set_status(nameStr + ": failed (" + (err.empty() ? "unreadable" : err) + ")");
 #ifdef METALRTX_ENABLE_LOGGING
-        os_log_info(metalrtx::log(), "Loaded Iris pack: %{public}s (%zu stages)",
-                    gActivePackPath.c_str(), plan.stages.size());
+                    os_log_error(metalrtx::log(), "Failed loading Iris pack: %{public}s (%{public}s)",
+                                 pathStr.c_str(), err.c_str());
 #endif
-    } else {
+                    return;
+                }
+
+                auto plan = metalrtx_iris::plan_pipeline(files);
+                if (gLoadGen.load() != myGen) return;
+
+                {
+                    std::lock_guard<std::mutex> lock(gPackMutex);
+                    gActivePackPath = pathStr;
+                    gOptionsModel.load_from_properties(files.shaders_properties);
+                    gRuntime.uniforms().set_properties(files.shaders_properties);
+                    gRuntime.configure(plan);
+                    gPackStatus = nameStr + ": running (" + std::to_string(plan.stages.size()) + " stages)";
+                }
+                renderer::MetalRenderer::shared().configure_plan(plan);
 #ifdef METALRTX_ENABLE_LOGGING
-        os_log_error(metalrtx::log(), "Failed loading Iris pack: %{public}s (%{public}s)",
-                     gActivePackPath.c_str(), err.c_str());
+                os_log_info(metalrtx::log(), "Loaded Iris pack: %{public}s (%zu stages)",
+                            pathStr.c_str(), plan.stages.size());
 #endif
-    }
+            } catch (const std::exception& ex) {
+                set_status(nameStr + ": error (" + ex.what() + ")");
+            } catch (...) {
+                set_status(nameStr + ": unknown load error");
+            }
+        }
+    });
 }
 
 } // namespace metalrtx

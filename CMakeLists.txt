@@ -23,6 +23,9 @@ add_library(metalrtx_core STATIC
     src/iris/rain_fix.cpp
     src/iris/atlas_classifier.cpp
     src/iris/bedrock_frame.cpp
+    src/iris/metal_translator.cpp
+    src/iris/draw_capture.cpp
+    src/iris/pack_options_ui.cpp
     src/iris/iris_pipeline.cpp
     src/iris/iris_translate.cpp
     src/iris/iris_gles.cpp

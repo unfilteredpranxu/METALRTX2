@@ -2,11 +2,14 @@
 #include "metalrtx/bedrock_frame.hpp"
 #include "metalrtx/cache_key.hpp"
 #include "metalrtx/debug_save.hpp"
+#include "metalrtx/draw_capture.hpp"
 #include "metalrtx/glsl_preprocessor.hpp"
 #include "metalrtx/iris_gles.hpp"
 #include "metalrtx/iris_pipeline.hpp"
 #include "metalrtx/iris_translate.hpp"
+#include "metalrtx/metal_translator.hpp"
 #include "metalrtx/pack_math.hpp"
+#include "metalrtx/pack_options_ui.hpp"
 #include "metalrtx/rain_fix.hpp"
 #include "metalrtx/shader_options.hpp"
 #include "metalrtx/zip_reader.hpp"
@@ -16,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <sstream>
 
 namespace {
 
@@ -470,6 +474,103 @@ void test_bedrock_frame_and_zero_regex() {
     assert(ts.glsl_es_source.find("texture(colortex0") != std::string::npos);
 }
 
+void test_milestone4_translator_capture_options() {
+    // 1. std140 uniform packer
+    std::string raw_glsl =
+        "#version 320 es\n"
+        "precision highp float;\n"
+        "uniform float u_time;\n"
+        "uniform vec2 u_res;\n"
+        "uniform vec3 u_sun;\n"
+        "uniform mat4 u_mvp;\n"
+        "uniform sampler2D tex0;\n"
+        "void main() {}\n";
+    auto packed = metalrtx_iris::pack_loose_uniforms_to_std140(raw_glsl, 1);
+    assert(packed.modified);
+    assert(packed.fields.size() == 4);
+    assert(packed.fields[0].offset == 0 && packed.fields[0].size == 4);   // float
+    assert(packed.fields[1].offset == 8 && packed.fields[1].size == 8);   // vec2 aligned to 8
+    assert(packed.fields[2].offset == 16 && packed.fields[2].size == 12); // vec3 aligned to 16
+    assert(packed.fields[3].offset == 32 && packed.fields[3].size == 64); // mat4 aligned to 16
+    assert(packed.total_size == 96);
+    assert(packed.rewritten_glsl.find("MLPlainUniforms") != std::string::npos);
+    assert(packed.rewritten_glsl.find("uniform sampler2D tex0;") != std::string::npos);
+
+    // 2. iOS 16-sampler limit sharing
+    std::ostringstream msl;
+    msl << "fragment float4 main0(";
+    for (int i = 0; i < 20; ++i) {
+        if (i > 0) msl << ", ";
+        msl << "sampler s" << i << " [[sampler(" << i << ")]]";
+    }
+    msl << ") { return float4(s16.get_width() + s19.get_width()); }";
+    uint32_t orig_n = 0, shared_n = 0;
+    std::string shared_msl = metalrtx_iris::metal_share_samplers(msl.str(), 16, &orig_n, &shared_n);
+    assert(orig_n == 20 && shared_n == 16);
+    assert(shared_msl.find("[[sampler(16)]]") == std::string::npos);
+    assert(shared_msl.find("[[sampler(19)]]") == std::string::npos);
+    assert(shared_msl.find("s0.get_width()") != std::string::npos);
+    assert(shared_msl.find("s3.get_width()") != std::string::npos);
+
+    // 3. Binary program cache round-trip + corruption rejection
+    metalrtx_iris::CachedMetalProgram prog;
+    prog.key = "deadbeef01234567";
+    prog.stages.push_back({ "main0", "fragment float4 main0() { return float4(1); }", { 0, 1, 2 } });
+    auto blob = metalrtx_iris::serialize_metal_program(prog);
+    metalrtx_iris::CachedMetalProgram out_prog;
+    assert(metalrtx_iris::deserialize_metal_program(blob.data(), blob.size(), out_prog));
+    assert(out_prog.key == prog.key && out_prog.stages.size() == 1 && out_prog.stages[0].sampler_remap.size() == 3);
+    blob.back() ^= 0xFFu;
+    assert(!metalrtx_iris::deserialize_metal_program(blob.data(), blob.size(), out_prog));
+    assert(!metalrtx_iris::deserialize_metal_program(blob.data(), 10, out_prog));
+
+    // 4. Draw validation guards + bounded FrameDrawLedger
+    metalrtx::game::DrawValidationInput vi{};
+    assert(metalrtx::game::validate_draw_call(vi) == metalrtx::game::DrawValidationStatus::ZeroCount);
+    vi.count = 6;
+    vi.indexed = true;
+    vi.has_index_buffer = false;
+    assert(metalrtx::game::validate_draw_call(vi) == metalrtx::game::DrawValidationStatus::MissingIndexBuffer);
+    vi.has_index_buffer = true;
+    vi.index_buffer_length = 8;
+    vi.index_stride = 2; // needs 12 bytes > 8
+    assert(metalrtx::game::validate_draw_call(vi) == metalrtx::game::DrawValidationStatus::IndexBufferOverflow);
+    vi.index_buffer_length = 12;
+    assert(metalrtx::game::validate_draw_call(vi) == metalrtx::game::DrawValidationStatus::Ok);
+
+    auto bucket = metalrtx::game::classify_draw_bucket(
+        false, false, false, false, false, false, metalrtx_iris::BedrockFlagBanner, true, false);
+    assert(bucket == metalrtx::game::DrawBucket::Banner);
+
+    metalrtx::game::FrameDrawLedger ledger;
+    ledger.begin_frame();
+    metalrtx::game::CapturedDrawMeta m{};
+    m.bucket = metalrtx::game::DrawBucket::OpaqueTerrain;
+    m.vertex_or_index_count = 36;
+    for (size_t i = 0; i < metalrtx::game::FrameDrawLedger::kMaxCapturedDraws + 5; ++i) {
+        ledger.record(m, false);
+    }
+    auto st = ledger.finish_frame();
+    assert(st.total_draws == metalrtx::game::FrameDrawLedger::kMaxCapturedDraws + 5);
+    assert(st.dropped_over_cap == 5);
+    assert(ledger.snapshot_draws().size() == metalrtx::game::FrameDrawLedger::kMaxCapturedDraws);
+
+    // 5. PackOptionsModel (§-code stripping, profile, toggle clamp, apply)
+    assert(metalrtx_pack::sanitize_option_label("\xC2\xA7" "aShadow Quality") == "Shadow Quality");
+    metalrtx_iris::ShaderOptionStore store;
+    store.parse("BLOOM=true\nSHADOW_RES=1024\nprofile.LOW=BLOOM=false\n");
+    metalrtx_pack::PackOptionsModel model;
+    model.load_from_properties(store, { "LOW", "HIGH" });
+    auto lines = model.schema_lines();
+    assert(!lines.empty() && lines[0].rfind("#profile|Profile|steps|0|0|LOW,HIGH,Custom", 0) == 0);
+    assert(model.set_by_id("BLOOM", 99.0f));
+    assert(model.set_by_id("BLOOM", 0.0f));
+    assert(model.overrides().at("BLOOM") == "false");
+    assert(model.set_by_id("java.apply", 1.0f));
+    assert(model.consume_apply_request() == true);
+    assert(model.consume_apply_request() == false);
+}
+
 } // namespace
 
 int main() {
@@ -483,6 +584,7 @@ int main() {
     test_directives_uniforms_and_legacy_glsl();
     test_rain_fix_and_atlas_classifier();
     test_bedrock_frame_and_zero_regex();
-    std::printf("All MetalRTX Milestone 3 tests PASSED.\n");
+    test_milestone4_translator_capture_options();
+    std::printf("All MetalRTX Milestone 4 tests PASSED.\n");
     return 0;
 }
