@@ -173,7 +173,26 @@ void java_packs_install() {
                     return;
                 }
 
-                auto plan = metalrtx_iris::plan_pipeline(files);
+                std::map<std::string, std::string> overridesCopy;
+                std::map<std::string, std::string> prevOverrides;
+                {
+                    std::lock_guard<std::mutex> lock(gPackMutex);
+                    const bool samePack = (gActivePackPath == pathStr);
+                    if (samePack) {
+                        prevOverrides = options_model().overrides();
+                    }
+                    options_model().load_from_properties(files.shaders_properties);
+                    if (samePack) {
+                        for (const auto& kv : prevOverrides) {
+                            if (kv.first.empty() || kv.first[0] == '#') continue;
+                            float v = (kv.second == "true" || kv.second == "1") ? 1.0f : 0.0f;
+                            options_model().set_by_id(kv.first, v);
+                        }
+                    }
+                    overridesCopy = options_model().overrides();
+                }
+
+                auto plan = metalrtx_iris::plan_pipeline(files, 0, overridesCopy);
                 if (gLoadGen.load() != myGen) return;
 
                 autolog::log_line("PACK", "OK " + nameStr +
@@ -184,24 +203,9 @@ void java_packs_install() {
                     autolog::log_line("STAGE", "planned: " + st.name + (st.enabled ? " (enabled)" : " (disabled)"));
                 }
 
-                std::map<std::string, std::string> overridesCopy;
                 {
                     std::lock_guard<std::mutex> lock(gPackMutex);
-                    const bool samePack = (gActivePackPath == pathStr);
-                    std::map<std::string, std::string> prevOverrides;
-                    if (samePack) {
-                        prevOverrides = options_model().overrides();
-                    }
                     gActivePackPath = pathStr;
-                    options_model().load_from_properties(files.shaders_properties);
-                    if (samePack) {
-                        for (const auto& kv : prevOverrides) {
-                            if (kv.first.empty() || kv.first[0] == '#') continue;
-                            float v = (kv.second == "true" || kv.second == "1") ? 1.0f : 0.0f;
-                            options_model().set_by_id(kv.first, v);
-                        }
-                    }
-                    overridesCopy = options_model().overrides();
                     runtime().uniforms().set_properties(files.shaders_properties);
                     runtime().configure(plan);
                     gPackStatus = nameStr + ": running (" + std::to_string(plan.stages.size()) + " stages)";

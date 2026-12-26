@@ -16,6 +16,8 @@ IrisUniforms::IrisUniforms() {
     values_["atlasSizeY"] = 1024.0f;
     values_["eyeBlockLight"] = 0.0f;
     values_["eyeSkyLight"] = 240.0f;
+    values_["eyeBrightnessSmoothX"] = 240.0f;
+    values_["eyeBrightnessSmoothY"] = 240.0f;
     values_["eyeBrightnessHalflife"] = 10.0f;
     values_["centerDepthHalflife"] = 1.0f;
     values_["alphaTestRef"] = 0.1f;
@@ -24,7 +26,12 @@ IrisUniforms::IrisUniforms() {
     values_["biome"] = 1.0f;
     values_["biome_category"] = 0.0f;
     values_["biome_precipitation"] = 0.0f;
+    values_["blindFactor"] = 0.0f;
     values_["blindness"] = 0.0f;
+    values_["endFlashIntensity"] = 0.0f;
+    values_["shadowFade"] = 1.0f;
+    values_["timeAngle"] = 0.25f;
+    values_["timeBrightness"] = 1.0f;
     values_["blockEntityId"] = 0.0f;
     values_["centerDepthSmooth"] = 0.5f;
     values_["cloudHeight"] = 192.0f;
@@ -177,10 +184,37 @@ void IrisUniforms::update_frame(const FrameInputs& in) {
     std::memcpy(gpu_.shadowModelView, in.shadow_model_view, sizeof(float) * 16);
     std::memcpy(gpu_.shadowProjection, in.shadow_projection, sizeof(float) * 16);
 
-    metalrtx_windows::mat4_invert(gpu_.gbufferModelView, gpu_.gbufferModelViewInverse);
-    metalrtx_windows::mat4_invert(gpu_.gbufferProjection, gpu_.gbufferProjectionInverse);
-    metalrtx_windows::mat4_invert(gpu_.shadowModelView, gpu_.shadowModelViewInverse);
-    metalrtx_windows::mat4_invert(gpu_.shadowProjection, gpu_.shadowProjectionInverse);
+    if (!metalrtx_windows::mat4_invert(gpu_.gbufferModelView, gpu_.gbufferModelViewInverse)) {
+        metalrtx_windows::mat4_identity(gpu_.gbufferModelView);
+        metalrtx_windows::mat4_identity(gpu_.gbufferModelViewInverse);
+    }
+    if (!metalrtx_windows::mat4_invert(gpu_.gbufferProjection, gpu_.gbufferProjectionInverse)) {
+        // Fallback non-singular perspective matrix (70 deg FOV, safe aspect)
+        const float w = (in.view_width > 1.0f) ? in.view_width : 1280.0f;
+        const float h = (in.view_height > 1.0f) ? in.view_height : 720.0f;
+        const float aspect = w / h;
+        const float n = (in.near_plane > 0.001f) ? in.near_plane : 0.05f;
+        const float f = (in.far_plane > n + 1.0f) ? in.far_plane : 256.0f;
+        const float fy = 1.0f / std::tan(0.5f * 70.0f * 0.01745329251994329577f);
+        std::memset(gpu_.gbufferProjection, 0, sizeof(float) * 16);
+        gpu_.gbufferProjection[0] = fy / aspect;
+        gpu_.gbufferProjection[5] = fy;
+        gpu_.gbufferProjection[10] = -(f + n) / (f - n);
+        gpu_.gbufferProjection[11] = -1.0f;
+        gpu_.gbufferProjection[14] = -(2.0f * f * n) / (f - n);
+        if (!metalrtx_windows::mat4_invert(gpu_.gbufferProjection, gpu_.gbufferProjectionInverse)) {
+            metalrtx_windows::mat4_identity(gpu_.gbufferProjection);
+            metalrtx_windows::mat4_identity(gpu_.gbufferProjectionInverse);
+        }
+    }
+    if (!metalrtx_windows::mat4_invert(gpu_.shadowModelView, gpu_.shadowModelViewInverse)) {
+        metalrtx_windows::mat4_identity(gpu_.shadowModelView);
+        metalrtx_windows::mat4_identity(gpu_.shadowModelViewInverse);
+    }
+    if (!metalrtx_windows::mat4_invert(gpu_.shadowProjection, gpu_.shadowProjectionInverse)) {
+        metalrtx_windows::mat4_identity(gpu_.shadowProjection);
+        metalrtx_windows::mat4_identity(gpu_.shadowProjectionInverse);
+    }
 
     gpu_.cameraPosition[0] = in.camera_pos[0];
     gpu_.cameraPosition[1] = in.camera_pos[1];
@@ -211,11 +245,15 @@ void IrisUniforms::update_frame(const FrameInputs& in) {
     gpu_.fogColor[2] = in.fog_color[2];
     gpu_.fogColor[3] = 1.0f;
 
-    gpu_.viewWidth = in.view_width;
-    gpu_.viewHeight = in.view_height;
-    gpu_.aspectRatio = (in.view_height > 0.0f) ? (in.view_width / in.view_height) : 1.0f;
-    gpu_.nearPlane = in.near_plane;
-    gpu_.farPlane = in.far_plane;
+    gpu_.viewWidth = (in.view_width > 1.0f && std::isfinite(in.view_width)) ? in.view_width : 1280.0f;
+    gpu_.viewHeight = (in.view_height > 1.0f && std::isfinite(in.view_height)) ? in.view_height : 720.0f;
+    gpu_.aspectRatio = gpu_.viewWidth / gpu_.viewHeight;
+    gpu_.nearPlane = (in.near_plane > 0.001f && std::isfinite(in.near_plane)) ? in.near_plane : 0.05f;
+    gpu_.farPlane = (in.far_plane > gpu_.nearPlane + 1.0f && std::isfinite(in.far_plane)) ? in.far_plane : 256.0f;
+    gpu_.upPosition[0] = 0.0f;
+    gpu_.upPosition[1] = 1.0f;
+    gpu_.upPosition[2] = 0.0f;
+    gpu_.upPosition[3] = 0.0f;
     gpu_.fogStart = in.fog_start;
     gpu_.fogEnd = in.fog_end;
     gpu_.rainStrength = in.rain_strength;
@@ -290,6 +328,11 @@ void IrisUniforms::update_frame(const FrameInputs& in) {
     float wrapped_sun_angle = static_cast<float>((in.world_time % 24000 + 24000) % 24000) / 24000.0f;
     gpu_.sunAngle = wrapped_sun_angle;
     gpu_.shadowAngle = day ? wrapped_sun_angle : std::fmod(wrapped_sun_angle + 0.5f, 1.0f);
+    set_value("timeAngle", wrapped_sun_angle);
+    set_value("timeBrightness", std::fmax(0.0f, std::fmin(1.0f, sy / 50.0f)));
+    set_value("shadowFade", 1.0f);
+    set_value("eyeBrightnessSmoothX", 240.0f);
+    set_value("eyeBrightnessSmoothY", 240.0f);
     gpu_.eyeAltitude = in.camera_pos[1];
     gpu_.alphaTestRef = value("alphaTestRef", 0.1f);
     gpu_.isEyeInWater = static_cast<int32_t>(value("isEyeInWater", 0.0f));

@@ -711,7 +711,15 @@ std::string build_fullscreen_vertex_msl(const std::vector<VaryingInterface>& fra
                 oss << "    out.loc" << v.location << " = float4(1.0);\n";
             }
         } else if (v.type == "vec3") {
-            oss << "    out.loc" << v.location << " = float3(uv, 0.0);\n";
+            if (lower.find("up") != std::string::npos) {
+                oss << "    out.loc" << v.location << " = float3(0.0, 1.0, 0.0);\n";
+            } else if (lower.find("sun") != std::string::npos || lower.find("light") != std::string::npos) {
+                oss << "    out.loc" << v.location << " = normalize(float3(0.35, 0.85, 0.38));\n";
+            } else if (lower.find("east") != std::string::npos) {
+                oss << "    out.loc" << v.location << " = float3(1.0, 0.0, 0.0);\n";
+            } else {
+                oss << "    out.loc" << v.location << " = float3(uv, 1.0);\n";
+            }
         } else if (v.type == "float") {
             oss << "    out.loc" << v.location << " = 1.0;\n";
         } else if (v.type == "int") {
@@ -788,7 +796,9 @@ std::string normalize_glsl_to_320es(const std::string& source,
     std::ostringstream out;
     // Always emit #version 320 es at byte 0 before any comments, newlines, or #defines.
     emit_preamble(out);
-    uint32_t next_sampler_binding = 0;
+    // Start sampler/image GLSL bindings at 4 so Vulkan descriptor set 0 never
+    // collides with UBO blocks MLIrisUniforms (0), MLPlainUniforms (1), MLIrisDraw (3).
+    uint32_t next_sampler_binding = 4;
     uint32_t next_varying_loc = 0;
     if (fixed_varying_locations) {
         for (const auto& kv : *fixed_varying_locations) {
@@ -1091,13 +1101,192 @@ bool translate_iris_shader(const std::string& raw_source,
     auto spv_report = inspect_spirv_bindings(spirv);
     (void)spv_report;
 
+    // Build lookup from GLSL layout(binding = B) -> original SamplerBinding metadata
+    std::map<uint32_t, SamplerBinding> by_glsl_binding;
+    std::map<std::string, SamplerBinding> by_name;
+    for (const auto& sb : out_shader.sampler_bindings) {
+        by_glsl_binding[sb.binding] = sb;
+        by_name[sb.name] = sb;
+        if (sb.name == "texture") by_name["ml_texture"] = sb;
+    }
+
     spirv_cross::CompilerMSL msl_compiler(std::move(spirv));
     spirv_cross::CompilerMSL::Options opts;
     opts.platform = spirv_cross::CompilerMSL::Options::iOS;
     opts.set_msl_version(2, 4);
     msl_compiler.set_msl_options(opts);
-    // Keep shader within iOS Metal's 16-sampler hardware limit per stage.
-    out_shader.metal_msl_source = metal_share_samplers(msl_compiler.compile(), 16);
+
+    spv::ExecutionModel exec_model = spv::ExecutionModelFragment;
+    if (stage == ShaderStage::Vertex) exec_model = spv::ExecutionModelVertex;
+    else if (stage == ShaderStage::Compute) exec_model = spv::ExecutionModelGLCompute;
+
+    // Explicitly pin uniform buffers so [[buffer(0)]]=MLIrisUniforms,
+    // [[buffer(1)]]=MLPlainUniforms, [[buffer(3)]]=MLIrisDraw deterministically.
+    // Use basetype=Struct and count=1 (samplers start at Vulkan binding 4) so
+    // UBO rules never collide with SPIRV-Cross automatic texture/sampler slots.
+    spirv_cross::ShaderResources spv_res = msl_compiler.get_shader_resources();
+    for (const auto& ubo : spv_res.uniform_buffers) {
+        uint32_t ds = msl_compiler.get_decoration(ubo.id, spv::DecorationDescriptorSet);
+        uint32_t b = msl_compiler.get_decoration(ubo.id, spv::DecorationBinding);
+        spirv_cross::MSLResourceBinding rb{};
+        rb.stage = exec_model;
+        rb.basetype = spirv_cross::SPIRType::Struct;
+        rb.desc_set = ds;
+        rb.binding = b;
+        rb.count = 1;
+        rb.msl_buffer = b;
+        msl_compiler.add_msl_resource_binding(rb);
+    }
+
+    // Explicitly assign strictly unique, collision-free MSL [[texture(N)]] / [[sampler(M)]]
+    // slots starting at 0 in ascending GLSL binding order so zero duplicate slots exist.
+    struct SpvTexEntry {
+        uint32_t id = 0;
+        uint32_t ds = 0;
+        uint32_t glsl_binding = 0;
+        bool is_storage = false;
+    };
+    std::vector<SpvTexEntry> all_tex;
+    auto push_tex_group = [&](const spirv_cross::SmallVector<spirv_cross::Resource>& grp, bool is_storage) {
+        for (const auto& res : grp) {
+            SpvTexEntry e;
+            e.id = static_cast<uint32_t>(res.id);
+            e.ds = msl_compiler.get_decoration(res.id, spv::DecorationDescriptorSet);
+            e.glsl_binding = msl_compiler.get_decoration(res.id, spv::DecorationBinding);
+            e.is_storage = is_storage;
+            all_tex.push_back(e);
+        }
+    };
+    push_tex_group(spv_res.sampled_images, false);
+    push_tex_group(spv_res.separate_images, false);
+    push_tex_group(spv_res.storage_images, true);
+    std::sort(all_tex.begin(), all_tex.end(), [](const SpvTexEntry& a, const SpvTexEntry& b) {
+        if (a.ds != b.ds) return a.ds < b.ds;
+        return a.glsl_binding < b.glsl_binding;
+    });
+    // Track explicit assignments (we let SPIRV-Cross auto-omit unused variables after compile,
+    // while guaranteeing zero duplicate [[texture(N)]] / [[sampler(M)]] slots).
+    uint32_t next_msl_tex = 0;
+    uint32_t next_msl_smp = 0;
+    for (const auto& e : all_tex) {
+        spirv_cross::MSLResourceBinding rb{};
+        rb.stage = exec_model;
+        rb.desc_set = e.ds;
+        rb.binding = e.glsl_binding;
+        rb.count = 1;
+        rb.msl_texture = next_msl_tex++;
+        rb.msl_sampler = e.is_storage ? 0u : next_msl_smp++;
+        msl_compiler.add_msl_resource_binding(rb);
+    }
+
+    // Compile first, then inspect the actual [[texture(N)]] and [[sampler(M)]]
+    // slots emitted by SPIRV-Cross so sampler_bindings matches MSL 1-to-1 even
+    // after SPIRV-Tools dead-code elimination removes unused samplers.
+    std::string raw_msl = msl_compiler.compile();
+    std::string final_msl = metal_share_samplers(raw_msl, 16);
+
+    auto parse_msl_attr_slots = [](const std::string& msl, const char* attr_prefix) {
+        std::map<std::string, uint32_t> slots;
+        const size_t entry = msl.find(" main0(");
+        const size_t start_search = (entry != std::string::npos) ? entry : 0;
+        const size_t close_paren = (entry != std::string::npos) ? msl.find(")\n{", entry) : std::string::npos;
+        const size_t end_search = (close_paren != std::string::npos) ? close_paren : msl.size();
+        const std::string needle = attr_prefix;
+        size_t pos = start_search;
+        while ((pos = msl.find(needle, pos)) != std::string::npos && pos < end_search) {
+            size_t d0 = pos + needle.size();
+            size_t d1 = msl.find(")]]", d0);
+            if (d1 == std::string::npos || d1 > end_search) break;
+            uint32_t idx = static_cast<uint32_t>(std::strtoul(msl.substr(d0, d1 - d0).c_str(), nullptr, 10));
+            size_t name_end = pos;
+            while (name_end > start_search && std::isspace(static_cast<unsigned char>(msl[name_end - 1]))) --name_end;
+            size_t name_start = name_end;
+            while (name_start > start_search && is_ident_char(static_cast<unsigned char>(msl[name_start - 1]))) --name_start;
+            std::string var_name = msl.substr(name_start, name_end - name_start);
+            if (!var_name.empty()) slots[var_name] = idx;
+            pos = d1 + 3;
+        }
+        return slots;
+    };
+
+    auto msl_tex_slots = parse_msl_attr_slots(final_msl, "[[texture(");
+    auto msl_smp_slots = parse_msl_attr_slots(final_msl, "[[sampler(");
+
+    // Map each emitted MSL texture parameter back to its exact SamplerBinding via SPIRV-Cross.
+    std::vector<SamplerBinding> matched_bindings;
+    std::unordered_set<uint32_t> seen_tex_slots;
+    auto collect_res = [&](const spirv_cross::SmallVector<spirv_cross::Resource>& resources) {
+        for (const auto& res : resources) {
+            std::string rname = msl_compiler.get_name(res.id);
+            if (rname.empty()) rname = res.name;
+            uint32_t tex_slot = 0xFFFFFFFFu;
+            uint32_t smp_slot = 0xFFFFFFFFu;
+            auto tit = msl_tex_slots.find(rname);
+            if (tit != msl_tex_slots.end()) {
+                tex_slot = tit->second;
+            } else {
+                uint32_t auto_t = msl_compiler.get_automatic_msl_resource_binding(res.id);
+                if (auto_t != static_cast<uint32_t>(-1)) {
+                    for (const auto& kv : msl_tex_slots) {
+                        if (kv.second == auto_t) {
+                            tex_slot = auto_t;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (tex_slot == 0xFFFFFFFFu || !seen_tex_slots.insert(tex_slot).second) continue;
+
+            auto sit = msl_smp_slots.find(rname + "Smplr");
+            if (sit != msl_smp_slots.end()) {
+                smp_slot = sit->second;
+            } else {
+                uint32_t auto_s = msl_compiler.get_automatic_msl_resource_binding_secondary(res.id);
+                if (auto_s != static_cast<uint32_t>(-1) && auto_s < 16u) {
+                    smp_slot = auto_s;
+                }
+            }
+
+            uint32_t glsl_b = msl_compiler.get_decoration(res.id, spv::DecorationBinding);
+            SamplerBinding sb;
+            auto bit = by_glsl_binding.find(glsl_b);
+            if (bit != by_glsl_binding.end()) {
+                sb = bit->second;
+            } else {
+                auto nit = by_name.find(rname);
+                if (nit != by_name.end()) {
+                    sb = nit->second;
+                } else {
+                    sb = classify_iris_sampler(rname, tex_slot);
+                }
+            }
+            sb.binding = tex_slot;
+            sb.sampler_slot = smp_slot;
+            matched_bindings.push_back(std::move(sb));
+        }
+    };
+    collect_res(spv_res.sampled_images);
+    collect_res(spv_res.separate_images);
+    collect_res(spv_res.storage_images);
+
+    // Fallback safety: if any [[texture(N)]] in final_msl was missed (e.g. unnamed), recover it.
+    for (const auto& kv : msl_tex_slots) {
+        if (seen_tex_slots.insert(kv.second).second) {
+            SamplerBinding sb;
+            auto nit = by_name.find(kv.first);
+            if (nit != by_name.end()) sb = nit->second;
+            else sb = classify_iris_sampler(kv.first, kv.second);
+            sb.binding = kv.second;
+            auto sit = msl_smp_slots.find(kv.first + "Smplr");
+            sb.sampler_slot = (sit != msl_smp_slots.end()) ? sit->second : 0xFFFFFFFFu;
+            matched_bindings.push_back(std::move(sb));
+        }
+    }
+
+    std::sort(matched_bindings.begin(), matched_bindings.end(),
+              [](const SamplerBinding& a, const SamplerBinding& b) { return a.binding < b.binding; });
+    out_shader.sampler_bindings = std::move(matched_bindings);
+    out_shader.metal_msl_source = std::move(final_msl);
     out_shader.used_spirv_cross = true;
 #endif
 

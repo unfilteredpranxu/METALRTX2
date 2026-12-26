@@ -2,6 +2,7 @@
 #include "metalrtx/metalrtx_encoder.hpp"
 #import <objc/runtime.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -49,6 +50,17 @@ static void extract_live_camera(const uint8_t* base, size_t len, MetalRTXFacts* 
     // Filter out orthographic/HUD/inventory draws so they never overwrite the live
     // 3D world perspective camera matrices.
     if (!metalrtx_iris::is_perspective_projection(obs.projection)) {
+        static int sSkipProjLogs = 0;
+        if (sSkipProjLogs < 6) {
+            ++sSkipProjLogs;
+            char cbuf[256];
+            std::snprintf(cbuf, sizeof(cbuf),
+                          "non-persp proj[0=%.3f 5=%.3f 10=%.3f 11=%.3f 14=%.3f 15=%.3f] label=%s",
+                          obs.projection[0], obs.projection[5], obs.projection[10],
+                          obs.projection[11], obs.projection[14], obs.projection[15],
+                          (facts.label && facts.label.UTF8String) ? facts.label.UTF8String : "?");
+            autolog::log_line("CAM_SKIP", cbuf);
+        }
         return;
     }
     if (facts.fogColorOffset >= 0 && static_cast<size_t>(facts.fogColorOffset) + 16 <= len) {
@@ -452,6 +464,12 @@ constexpr NSUInteger kMaxSamplerSlots = 16;
                     const uint8_t* raw = static_cast<const uint8_t*>(ubuf.contents);
                     if (raw) {
                         metalrtx::game::extract_live_camera(raw + uoff, ubuf.length - uoff, _currentFacts);
+                    }
+                } else if (ubuf && ubuf.storageMode == MTLStorageModePrivate) {
+                    static int sPrivLogs = 0;
+                    if (sPrivLogs < 4) {
+                        ++sPrivLogs;
+                        autolog::log_line("CAM_SKIP", "vertex _mtl_u buffer uses MTLStorageModePrivate");
                     }
                 }
             }

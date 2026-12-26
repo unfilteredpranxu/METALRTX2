@@ -177,11 +177,12 @@ void GlslPreprocessor::set_include_resolver(IncludeResolver resolver) {
     include_resolver_ = std::move(resolver);
 }
 
-std::string GlslPreprocessor::strip_comments(const std::string& src) const {
+std::string GlslPreprocessor::strip_comments(const std::string& src, bool keep_directive_comments) const {
     std::string out;
     out.reserve(src.size());
     bool in_block = false;
     bool in_line = false;
+    size_t block_start = 0;
     for (size_t i = 0; i < src.size(); ++i) {
         char c = src[i];
         char next = (i + 1 < src.size()) ? src[i + 1] : '\0';
@@ -195,8 +196,32 @@ std::string GlslPreprocessor::strip_comments(const std::string& src) const {
         if (in_block) {
             if (c == '*' && next == '/') {
                 in_block = false;
+                if (keep_directive_comments && i >= block_start) {
+                    std::string body = src.substr(block_start, i - block_start);
+                    if (body.find("DRAWBUFFERS") != std::string::npos ||
+                        body.find("RENDERTARGETS") != std::string::npos) {
+                        out.append("/*");
+                        out.append(body);
+                        out.append("*/");
+                    } else if (body.find("Format") != std::string::npos &&
+                               body.find("const") != std::string::npos) {
+                        // Preserve OptiFine format constant declarations inside block comments.
+                        std::istringstream bss(body);
+                        std::string bl;
+                        while (std::getline(bss, bl)) {
+                            if (bl.find("const") != std::string::npos && bl.find("Format") != std::string::npos) {
+                                out.append(bl);
+                                out.push_back('\n');
+                            }
+                        }
+                    } else {
+                        for (char bc : body) {
+                            if (bc == '\n') out.push_back('\n');
+                        }
+                    }
+                }
                 ++i;
-            } else if (c == '\n') {
+            } else if (!keep_directive_comments && c == '\n') {
                 out.push_back('\n');
             }
             continue;
@@ -208,6 +233,7 @@ std::string GlslPreprocessor::strip_comments(const std::string& src) const {
         }
         if (c == '/' && next == '*') {
             in_block = true;
+            block_start = i + 2;
             ++i;
             continue;
         }
@@ -330,10 +356,11 @@ bool GlslPreprocessor::process(const std::string& source,
                                const std::string& filename,
                                std::string& out_source,
                                std::string& error_out,
-                               int max_include_depth) {
+                               int max_include_depth,
+                               bool keep_directive_comments) {
     out_source.clear();
     error_out.clear();
-    return process_internal(source, filename, out_source, error_out, 0, max_include_depth);
+    return process_internal(source, filename, out_source, error_out, 0, max_include_depth, keep_directive_comments);
 }
 
 bool GlslPreprocessor::process_internal(const std::string& source,
@@ -341,13 +368,14 @@ bool GlslPreprocessor::process_internal(const std::string& source,
                                         std::string& out_source,
                                         std::string& error_out,
                                         int include_depth,
-                                        int max_include_depth) {
+                                        int max_include_depth,
+                                        bool keep_directive_comments) {
     if (include_depth > max_include_depth) {
         error_out = filename + ": maximum #include depth exceeded";
         return false;
     }
 
-    std::string clean = strip_comments(source);
+    std::string clean = strip_comments(source, keep_directive_comments);
     // Join backslash line continuations (common in BSL / Complementary multi-line #define macros)
     std::string joined;
     joined.reserve(clean.size());
@@ -507,7 +535,7 @@ bool GlslPreprocessor::process_internal(const std::string& source,
                 return false;
             }
             if (!process_internal(inc_src, inc_path, out_source, error_out,
-                                  include_depth + 1, max_include_depth)) {
+                                  include_depth + 1, max_include_depth, keep_directive_comments)) {
                 return false;
             }
         } else {

@@ -1,4 +1,5 @@
 #include "metalrtx/iris_pipeline.hpp"
+#include "metalrtx/glsl_preprocessor.hpp"
 #include "metalrtx/zip_reader.hpp"
 #include <algorithm>
 #include <cctype>
@@ -206,7 +207,9 @@ bool load_iris_pack_zip(const std::string& zip_path, IrisFiles& out_files, std::
     return true;
 }
 
-IrisPipelinePlan plan_pipeline(const IrisFiles& files, int dimension) {
+IrisPipelinePlan plan_pipeline(const IrisFiles& files,
+                               int dimension,
+                               const std::map<std::string, std::string>& option_overrides) {
     IrisPipelinePlan plan;
     plan.shadow_entities = files.shaders_properties.get_bool("shadowEntities", true);
     plan.shadow_block_entities = files.shaders_properties.get_bool("shadowBlockEntities", true);
@@ -277,15 +280,50 @@ IrisPipelinePlan plan_pipeline(const IrisFiles& files, int dimension) {
 
         if (!has_any) continue;
 
+        auto preprocess_for_directives = [&](const std::string& src,
+                                             const std::string& fname,
+                                             bool is_frag) -> std::string {
+            GlslPreprocessor pp;
+            pp.define("IS_IRIS", "1");
+            pp.define("MC_VERSION", "12104");
+            pp.define("MC_GL_VERSION", "320");
+            pp.define("MC_GLSL_VERSION", "320");
+            pp.define("MC_OS_IOS", "1");
+            if (is_frag) pp.define("FSH", "1");
+            else pp.define("VSH", "1");
+            if (dimension == 1) pp.define("NETHER", "1");
+            else if (dimension == 2) pp.define("END", "1");
+            else pp.define("OVERWORLD", "1");
+            for (const auto& kv : option_overrides) {
+                if (kv.first.empty() || kv.first[0] == '#') continue;
+                if (kv.second == "false") pp.undef(kv.first);
+                else if (kv.second == "true") pp.define(kv.first, "1");
+                else pp.define(kv.first, kv.second);
+            }
+            pp.set_include_resolver([&files, dimension](const std::string& path, std::string& out_src) -> bool {
+                return files.read_file_for_dimension(path, dimension, out_src);
+            });
+            std::string expanded, perr;
+            if (pp.process(src, fname, expanded, perr, 16, true) && !expanded.empty()) {
+                return expanded;
+            }
+            return src;
+        };
+
         if (!spec.fragment_source.empty()) {
-            StageDirectives sd = parse_stage_directives(spec.fragment_source);
+            std::string prep_frag = preprocess_for_directives(spec.fragment_source, name + ".fsh", true);
+            StageDirectives sd = parse_stage_directives(prep_frag);
+            if (!sd.has_draw_buffers) {
+                sd = parse_stage_directives(spec.fragment_source);
+            }
             if (sd.has_draw_buffers && !sd.draw_buffers.empty()) {
                 spec.draw_buffers = std::move(sd.draw_buffers);
             }
-            parse_pack_const_directives(spec.fragment_source, plan.directives);
+            parse_pack_const_directives(prep_frag, plan.directives);
         }
         if (!spec.vertex_source.empty()) {
-            parse_pack_const_directives(spec.vertex_source, plan.directives);
+            std::string prep_vert = preprocess_for_directives(spec.vertex_source, name + ".vsh", false);
+            parse_pack_const_directives(prep_vert, plan.directives);
         }
 
         std::string toggle_key = "program." + name + ".enabled";

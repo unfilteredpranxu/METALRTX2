@@ -76,7 +76,10 @@ bool load_iris_pack_zip(const std::string& zip_path, IrisFiles& out_files, std::
 
 /// Builds an IrisPipelinePlan from loaded pack files and properties.
 /// Honors program.<name>.enabled, shadowEntities, shadowBlockEntities,
+/// active #include/#ifdef DRAWBUFFERS/RENDERTARGETS/const directives,
 /// and dimension directory selection (0=Overworld/world0, 1=Nether/world-1, 2=End/world1).
-IrisPipelinePlan plan_pipeline(const IrisFiles& files, int dimension = 0);
+IrisPipelinePlan plan_pipeline(const IrisFiles& files,
+                               int dimension = 0,
+                               const std::map<std::string, std::string>& option_overrides = {});
 
 } // namespace metalrtx_iris

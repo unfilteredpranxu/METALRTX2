@@ -234,17 +234,42 @@ void tag_pipeline_state(id<MTLRenderPipelineState> pso,
     classify_text(desc.label, facts);
     classify_text(desc.vertexFunction.name, facts);
     classify_text(desc.fragmentFunction.name, facts);
-    facts.isBlended = desc.colorAttachments[0].isBlendingEnabled;
+    MTLRenderPipelineColorAttachmentDescriptor* att0 = desc.colorAttachments[0];
+    const BOOL isTrivialOverwrite =
+        (att0.sourceRGBBlendFactor == MTLBlendFactorOne &&
+         att0.destinationRGBBlendFactor == MTLBlendFactorZero &&
+         att0.rgbBlendOperation == MTLBlendOperationAdd);
+    facts.isBlended = (att0.isBlendingEnabled && !isTrivialOverwrite);
     classify_reflection(reflection, facts);
 
-    // Infer bucket when reflection flags alone are generic (_mtl_u without explicit label).
-    if (!facts.isEntity && !facts.isSky && !facts.isWeather && !facts.isHand &&
-        !(facts.bedrockFlags & metalrtx_iris::BedrockFlagUiOrGlyph)) {
-        if (facts.isBlended && !facts.isCutout) {
-            facts.isWater = YES;
-        } else if (facts.hasLiveCameraLayout) {
+    // Do NOT force facts.isWater = YES purely from isBlendingEnabled: Bedrock enables
+    // blending on opaque/End terrain passes too. Only explicit labels mark water;
+    // draw-time classification separates cutout/water using depthWrite + non-trivial blend.
+    if (!facts.isEntity && !facts.isSky && !facts.isWeather && !facts.isHand && !facts.isWater &&
+        !(facts.bedrockFlags & (metalrtx_iris::BedrockFlagUiOrGlyph | metalrtx_iris::BedrockFlagGlint))) {
+        if (facts.hasLiveCameraLayout) {
             facts.isTerrain = YES;
         }
+    }
+
+    static std::atomic<int> sLoggedTags{0};
+    if (facts.hasLiveCameraLayout && sLoggedTags.fetch_add(1) < 8) {
+        char tbuf[256];
+        std::snprintf(tbuf, sizeof(tbuf),
+                      "label=%s blend=%d(src=%lu dst=%lu op=%lu) effBlend=%d terrain=%d cutout=%d water=%d entity=%d sky=%d hand=%d",
+                      (facts.label && facts.label.UTF8String) ? facts.label.UTF8String : "?",
+                      att0.isBlendingEnabled ? 1 : 0,
+                      static_cast<unsigned long>(att0.sourceRGBBlendFactor),
+                      static_cast<unsigned long>(att0.destinationRGBBlendFactor),
+                      static_cast<unsigned long>(att0.rgbBlendOperation),
+                      facts.isBlended ? 1 : 0,
+                      facts.isTerrain ? 1 : 0,
+                      facts.isCutout ? 1 : 0,
+                      facts.isWater ? 1 : 0,
+                      facts.isEntity ? 1 : 0,
+                      facts.isSky ? 1 : 0,
+                      facts.isHand ? 1 : 0);
+        autolog::log_line("PSO_TAG", tbuf);
     }
 
     objc_setAssociatedObject(pso, &kFactsKey, facts, OBJC_ASSOCIATION_RETAIN_NONATOMIC);

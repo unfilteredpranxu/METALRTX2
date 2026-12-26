@@ -114,6 +114,7 @@ private:
     id<MTLBuffer> plain_uniform_ring_[3]{};
     NSUInteger frame_slot_ = 0;
 
+    bool needs_initial_clear_ = true;
     mutable std::mutex state_mutex_;
     NSMutableDictionary<NSString*, id<MTLRenderPipelineState>>* pipeline_cache_ = nil;
     NSMutableDictionary<NSString*, id<MTLComputePipelineState>>* compute_cache_ = nil;

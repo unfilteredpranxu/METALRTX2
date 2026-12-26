@@ -707,7 +707,7 @@ void test_milestone8_real_iris_compat() {
     assert(ts.glsl_es_source.find("GL_ARB_shader_texture_lod") == std::string::npos);
     assert(ts.glsl_es_source.find("((c) * 1.5)") != std::string::npos);
     assert(ts.glsl_es_source.find("uniform float viewWidth;") == std::string::npos); // deduplicated against UBO
-    assert(ts.glsl_es_source.find("layout(binding = 0) uniform highp sampler2D colortex0;") != std::string::npos);
+    assert(ts.glsl_es_source.find("layout(binding = 4) uniform highp sampler2D colortex0;") != std::string::npos);
     assert(ts.glsl_es_source.find("layout(location = 0) in vec2 texcoord;") != std::string::npos);
     assert(ts.sampler_bindings.size() == 3);
     assert(ts.sampler_bindings[0].semantic == metalrtx_iris::SamplerSemantic::Colortex && ts.sampler_bindings[0].index == 0);
@@ -715,6 +715,22 @@ void test_milestone8_real_iris_compat() {
     assert(ts.sampler_bindings[2].semantic == metalrtx_iris::SamplerSemantic::Noisetex);
     assert(ts.fullscreen_vert_msl.find("[[user(locn0)]]") != std::string::npos);
     assert(ts.fullscreen_vert_msl.find("out.loc0 = uv;") != std::string::npos);
+
+    // 3. Verify #include-expanded DRAWBUFFERS and R11F_G11F_B10F format directives
+    metalrtx_iris::IrisFiles inc_files;
+    inc_files.files["world0/composite5.fsh"] = "#version 120\n#define FSH\n#include \"/program/composite5.glsl\"\n";
+    inc_files.files["program/composite5.glsl"] =
+        "/*\nconst int colortex0Format = R11F_G11F_B10F;\n*/\n"
+        "void main() {\n"
+        "/* DRAWBUFFERS:12 */\n"
+        "gl_FragData[0] = vec4(1.0);\n"
+        "gl_FragData[1] = vec4(0.0);\n"
+        "}\n";
+    auto inc_plan = metalrtx_iris::plan_pipeline(inc_files, 0);
+    const auto* c5 = inc_plan.find_stage("composite5");
+    assert(c5 != nullptr);
+    assert(c5->draw_buffers.size() == 2 && c5->draw_buffers[0] == 1 && c5->draw_buffers[1] == 2);
+    assert(inc_plan.directives.colortex_formats[0] == metalrtx_iris::ColortexFormat::R11G11B10F);
 }
 
 void test_milestone9_shadow_noise_and_ping_pong() {
@@ -939,7 +955,7 @@ void test_milestone11_comma_decls_and_directives() {
     std::string norm = metalrtx_iris::normalize_glsl_to_320es(
         fsrc, metalrtx_iris::ShaderStage::Fragment, &sbs, &vs);
     assert(sbs.size() == 3);
-    assert(sbs[0].binding == 0 && sbs[1].binding == 1 && sbs[2].binding == 2);
+    assert(sbs[0].binding == 4 && sbs[1].binding == 5 && sbs[2].binding == 6);
     assert(sbs[2].semantic == metalrtx_iris::SamplerSemantic::Noisetex);
     assert(vs.size() == 3);
     assert(norm.find("layout(location = 0) in vec2 texcoord;") != std::string::npos);

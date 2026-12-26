@@ -611,14 +611,22 @@ void MetalRenderer::set_dimension(int dimension) {
     if (dimension < 0 || dimension > 2 || dimension == current_dimension_) return;
     current_dimension_ = dimension;
     if (!has_pack_files_) return;
-    auto replanned = metalrtx_iris::plan_pipeline(pack_files_, dimension);
+    auto replanned = metalrtx_iris::plan_pipeline(pack_files_, dimension, option_overrides_);
     gles_.configure(replanned);
+    gles_.uniforms().set_properties(pack_files_.shaders_properties);
     shadow_res_ = replanned.directives.shadow_map_resolution;
     width_ = 0;
     height_ = 0;
+    needs_initial_clear_ = true;
+    world_diagnostics_logged_ = false;
     translated_pass_cache_.clear();
+    translated_world_cache_.clear();
+    translated_compute_cache_.clear();
     if (pipeline_cache_) {
         [pipeline_cache_ removeAllObjects];
+    }
+    if (compute_cache_) {
+        [compute_cache_ removeAllObjects];
     }
     autolog::log_line("DIM", "Switched Iris pipeline to dimension=" + std::to_string(dimension) +
                              " stages=" + std::to_string(replanned.stages.size()));
@@ -820,6 +828,7 @@ void MetalRenderer::ensure_targets(NSUInteger width, NSUInteger height) {
     for (int i = 0; i < 2; ++i) {
         shadowtex_[i] = [device_ newTextureWithDescriptor:shadow_desc];
     }
+    needs_initial_clear_ = true;
 }
 
 id<MTLRenderPipelineState> MetalRenderer::pipeline_for(const std::string& cache_key,
@@ -1009,8 +1018,48 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
                 std::memcpy(ubuf.contents, &gles_.uniforms().gpu_uniforms(), sizeof(metalrtx_iris::IrisFrameUniforms));
             }
 
-            // Seed colortex0 via fullscreen render-pass copy so BGRA8Unorm (format=80)
-            // converts cleanly into RGBA8Unorm / RGBA16Float without blit format traps.
+            // Clear unpopulated Iris color/depth targets so MTLStorageModePrivate garbage
+            // never leaks into deferred, bloom, auto-exposure, or final passes.
+            auto clear_color_tex = [&](id<MTLTexture> tex, double r, double g, double b, double a) {
+                if (!tex) return;
+                MTLRenderPassDescriptor* crpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                crpd.colorAttachments[0].texture = tex;
+                crpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+                crpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                crpd.colorAttachments[0].clearColor = MTLClearColorMake(r, g, b, a);
+                id<MTLRenderCommandEncoder> cenc = [command_buffer renderCommandEncoderWithDescriptor:crpd];
+                if (cenc) [cenc endEncoding];
+            };
+            auto clear_depth_tex = [&](id<MTLTexture> tex, double d) {
+                if (!tex) return;
+                MTLRenderPassDescriptor* drpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                drpd.depthAttachment.texture = tex;
+                drpd.depthAttachment.loadAction = MTLLoadActionClear;
+                drpd.depthAttachment.storeAction = MTLStoreActionStore;
+                drpd.depthAttachment.clearDepth = d;
+                id<MTLRenderCommandEncoder> denc = [command_buffer renderCommandEncoderWithDescriptor:drpd];
+                if (denc) [denc endEncoding];
+            };
+
+            if (needs_initial_clear_) {
+                needs_initial_clear_ = false;
+                for (int i = 0; i < 16; ++i) {
+                    const bool is_norm = (i == 6);
+                    clear_color_tex(colortex_a_[i], is_norm ? 0.5 : 0.0, is_norm ? 0.5 : 0.0, is_norm ? 1.0 : 0.0, 1.0);
+                    clear_color_tex(colortex_b_[i], is_norm ? 0.5 : 0.0, is_norm ? 0.5 : 0.0, is_norm ? 1.0 : 0.0, 1.0);
+                }
+                for (int i = 0; i < 2; ++i) clear_depth_tex(shadowtex_[i], 1.0);
+            }
+            for (int i = 1; i <= 7; ++i) {
+                const bool is_norm = (i == 6);
+                clear_color_tex(colortex(i, false), is_norm ? 0.5 : 0.0, is_norm ? 0.5 : 0.0, is_norm ? 1.0 : 0.0, 1.0);
+            }
+            for (int i = 0; i < 3; ++i) {
+                clear_depth_tex(depthtex_[i], 1.0);
+            }
+
+            // Seed colortex0 via fullscreen render-pass copy (with MTLLoadActionClear first)
+            // so BGRA8Unorm (format=80) converts cleanly into RGBA8Unorm / RGBA16Float / RG11B10Float.
             id<MTLTexture> dst0 = colortex(0, false);
             if (dst0 && dst0.width > 0 && dst0.height > 0 &&
                 drawable_texture.textureType == MTLTextureType2D &&
@@ -1026,7 +1075,8 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
                 if (copyPso) {
                     MTLRenderPassDescriptor* cpRpd = [MTLRenderPassDescriptor renderPassDescriptor];
                     cpRpd.colorAttachments[0].texture = dst0;
-                    cpRpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                    cpRpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    cpRpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
                     cpRpd.colorAttachments[0].storeAction = MTLStoreActionStore;
                     id<MTLRenderCommandEncoder> cpEnc = [command_buffer renderCommandEncoderWithDescriptor:cpRpd];
                     if (cpEnc) {
@@ -1114,6 +1164,26 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
                                       std::to_string(prog.fragment_msl.size()) + "B MSL, " +
                                       std::to_string(prog.sampler_bindings.size()) + " samplers, " +
                                       std::to_string(prog.plain_uniform_fields.size()) + " plain uniforms");
+                    // Temporary diagnostic mapping once per pass per pack load.
+                    std::string outs_str;
+                    for (size_t oi = 0; oi < pass.color_outputs.size(); ++oi) {
+                        if (oi > 0) outs_str += ",";
+                        outs_str += std::to_string(pass.color_outputs[oi]);
+                    }
+                    std::string smp_str;
+                    for (size_t si = 0; si < prog.sampler_bindings.size(); ++si) {
+                        if (si > 0) smp_str += ", ";
+                        const auto& sb = prog.sampler_bindings[si];
+                        smp_str += sb.name + "->tex(" + std::to_string(sb.binding) + ")";
+                        if (sb.sampler_slot != 0xFFFFFFFFu) {
+                            smp_str += "/smp(" + std::to_string(sb.sampler_slot) + ")";
+                        }
+                    }
+                    autolog::log_line("IRIS_BIND", spec->name +
+                                      " color_outputs=[" + outs_str + "]" +
+                                      " iris_ubo=" + std::to_string(prog.iris_ubo_slot) +
+                                      " plain_ubo=" + std::to_string(prog.plain_ubo_slot) +
+                                      " samplers=[" + smp_str + "]");
                 } else {
                     autolog::log_line("IRIS_ERR", spec->name + ".fsh: " +
                                       (err.empty() ? "no SPIRV-Cross output" : err));
@@ -1212,7 +1282,13 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
                     tex = colortex(sb.index, false);
                     break;
                 case metalrtx_iris::SamplerSemantic::Depthtex:
-                    tex = (sb.index == 0 && last_scene_depth_) ? last_scene_depth_ : depthtex(sb.index);
+                    if (sb.index == 0 && last_scene_depth_ &&
+                        last_scene_depth_.width == drawable_texture.width &&
+                        last_scene_depth_.height == drawable_texture.height) {
+                        tex = last_scene_depth_;
+                    } else {
+                        tex = depthtex(sb.index);
+                    }
                     break;
                 case metalrtx_iris::SamplerSemantic::Shadowtex:
                     tex = shadowtex(sb.index);
@@ -1237,8 +1313,8 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
                     break;
             }
             if (tex) [enc setFragmentTexture:tex atIndex:sb.binding];
-            if (sb.is_shadow_sampler && shadow_compare_sampler_ && sb.binding < 16) {
-                [enc setFragmentSamplerState:shadow_compare_sampler_ atIndex:sb.binding];
+            if (sb.is_shadow_sampler && shadow_compare_sampler_ && sb.sampler_slot < 16u) {
+                [enc setFragmentSamplerState:shadow_compare_sampler_ atIndex:sb.sampler_slot];
             }
         }
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -1247,9 +1323,14 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
         if (pass.phase == metalrtx_iris::StagePhase::Final) {
             irisFinalRan = true;
         } else {
+            uint16_t flipped_mask = 0;
             for (int idx : pass.color_outputs) {
+                if (idx < 0 || idx >= 16) continue;
+                uint16_t bit = static_cast<uint16_t>(1u << idx);
+                if (flipped_mask & bit) continue;
+                flipped_mask |= bit;
                 gles_.flip_color_target(idx);
-                if (idx >= 0 && idx < 16 && gles_.color_target(idx).mipmap) {
+                if (gles_.color_target(idx).mipmap) {
                     id<MTLTexture> written = colortex(idx, false);
                     if (written && written.mipmapLevelCount > 1) {
                         id<MTLBlitCommandEncoder> mipBlit = [command_buffer blitCommandEncoder];

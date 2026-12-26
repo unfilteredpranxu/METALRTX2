@@ -29,10 +29,11 @@ public:
                  const std::string& filename,
                  std::string& out_source,
                  std::string& error_out,
-                 int max_include_depth = 16);
+                 int max_include_depth = 16,
+                 bool keep_directive_comments = false);
 
 private:
-    std::string strip_comments(const std::string& src) const;
+    std::string strip_comments(const std::string& src, bool keep_directive_comments) const;
     std::string expand_macros(const std::string& line, int depth = 0) const;
     bool eval_condition(const std::string& expr) const;
     bool process_internal(const std::string& source,
@@ -40,7 +41,8 @@ private:
                           std::string& out_source,
                           std::string& error_out,
                           int include_depth,
-                          int max_include_depth);
+                          int max_include_depth,
+                          bool keep_directive_comments);
 
     std::map<std::string, Macro> macros_;
     IncludeResolver include_resolver_;

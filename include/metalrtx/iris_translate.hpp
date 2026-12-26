@@ -29,10 +29,11 @@ enum class SamplerSemantic : uint8_t {
 
 struct SamplerBinding {
     std::string name;
-    uint32_t binding = 0; // Metal texture index / GLSL layout(binding = N)
+    uint32_t binding = 0;                // Exact Metal [[texture(N)]] slot emitted by SPIRV-Cross
     SamplerSemantic semantic = SamplerSemantic::Unknown;
     int32_t index = 0;
-    bool is_shadow_sampler = false; // sampler2DShadow -> hardware compare sampler
+    bool is_shadow_sampler = false;      // sampler2DShadow -> hardware compare sampler
+    uint32_t sampler_slot = 0xFFFFFFFFu; // Exact Metal [[sampler(M)]] slot (0xFFFFFFFFu if none)
 };
 
 struct VaryingInterface {

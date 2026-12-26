@@ -6,6 +6,7 @@
 #include "metalrtx/pack_math.hpp"
 #include "metalrtx/shadow_and_world.hpp"
 #import <os/log.h>
+#include <cmath>
 #include <cstring>
 
 namespace metalrtx {
@@ -244,6 +245,18 @@ void run_will_present(id cmdBuf, id<MTLDrawable> drawable) {
         inputs.view_width = static_cast<float>(tex.width);
         inputs.view_height = static_cast<float>(tex.height);
         inputs.rain_strength = stats.saw_weather ? 1.0f : 0.0f;
+        {
+            const float aspect = (inputs.view_height > 1.0f) ? (inputs.view_width / inputs.view_height) : 1.0f;
+            const float n = inputs.near_plane;
+            const float f = inputs.far_plane;
+            const float fy = 1.0f / std::tan(0.5f * 70.0f * 0.01745329251994329577f);
+            std::memset(inputs.projection, 0, sizeof(inputs.projection));
+            inputs.projection[0] = fy / aspect;
+            inputs.projection[5] = fy;
+            inputs.projection[10] = -(f + n) / (f - n);
+            inputs.projection[11] = -1.0f;
+            inputs.projection[14] = -(2.0f * f * n) / (f - n);
+        }
 
         metalrtx_iris::BedrockCameraObservation obs{};
         bool hasLiveCam = game::get_live_camera(obs);

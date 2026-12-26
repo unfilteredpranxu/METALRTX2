@@ -23,6 +23,7 @@ size_t skip_ws(const std::string& s, size_t i) {
 bool find_comment_directive(const std::string& src, const char* key, std::string& out_payload) {
     const size_t key_len = std::char_traits<char>::length(key);
     size_t pos = 0;
+    bool found = false;
     while ((pos = src.find("/*", pos)) != std::string::npos) {
         size_t i = skip_ws(src, pos + 2);
         if (i + key_len <= src.size() && src.compare(i, key_len, key) == 0) {
@@ -32,13 +33,13 @@ bool find_comment_directive(const std::string& src, const char* key, std::string
                 size_t end = src.find("*/", start);
                 if (end != std::string::npos) {
                     out_payload = src.substr(start, end - start);
-                    return true;
+                    found = true;
                 }
             }
         }
         pos += 2;
     }
-    return false;
+    return found;
 }
 
 // Parses "const <type> <name> = <value>;" with zero std::regex overhead.
@@ -117,7 +118,7 @@ ColortexFormat parse_colortex_format(const std::string& token, bool* recognized)
     if (recognized) *recognized = true;
     if (up == "RGBA16F" || up == "RGBA16") return ColortexFormat::RGBA16F;
     if (up == "RGBA32F") return ColortexFormat::RGBA32F;
-    if (up == "R11G11B10F") return ColortexFormat::R11G11B10F;
+    if (up == "R11G11B10F" || up == "R11F_G11F_B10F") return ColortexFormat::R11G11B10F;
     if (up == "RGB16F" || up == "RGB16") return ColortexFormat::RGB16F;
     if (up == "RG16F" || up == "RG16") return ColortexFormat::RG16F;
     if (up == "RG32F") return ColortexFormat::RG32F;
