@@ -16,8 +16,14 @@ std::mutex gPackMutex;
 std::string gActivePackPath;
 std::string gPackStatus = "No pack selected (postprocess active)";
 std::atomic<uint64_t> gLoadGen{0};
-metalrtx_iris::IrisGles gRuntime;
-metalrtx_pack::PackOptionsModel gOptionsModel;
+metalrtx_iris::IrisGles& runtime() {
+    static metalrtx_iris::IrisGles instance;
+    return instance;
+}
+metalrtx_pack::PackOptionsModel& options_model() {
+    static metalrtx_pack::PackOptionsModel instance;
+    return instance;
+}
 NSString* const kJavaPackKey = @"metalrtx_java_pack";
 
 dispatch_queue_t pack_loader_queue() {
@@ -63,7 +69,7 @@ NSString* java_pack_status() {
 
 NSArray<NSString*>* java_pack_option_lines() {
     std::lock_guard<std::mutex> lock(gPackMutex);
-    auto lines = gOptionsModel.schema_lines();
+    auto lines = options_model().schema_lines();
     NSMutableArray<NSString*>* arr = [NSMutableArray arrayWithCapacity:lines.size()];
     for (const auto& line : lines) {
         NSString* s = [NSString stringWithUTF8String:line.c_str()];
@@ -80,8 +86,8 @@ BOOL java_pack_set_option(NSString* optionId, float value) {
     bool shouldReload = false;
     {
         std::lock_guard<std::mutex> lock(gPackMutex);
-        ok = gOptionsModel.set_by_id(utf8, value);
-        if (ok && gOptionsModel.consume_apply_request()) {
+        ok = options_model().set_by_id(utf8, value);
+        if (ok && options_model().consume_apply_request()) {
             shouldReload = true;
         }
     }
@@ -102,10 +108,10 @@ void java_packs_install() {
     if (saved.length == 0) {
         std::lock_guard<std::mutex> lock(gPackMutex);
         gActivePackPath.clear();
-        gOptionsModel.clear();
+        options_model().clear();
         gPackStatus = "No pack selected (postprocess active)";
         metalrtx_iris::IrisPipelinePlan empty_plan;
-        gRuntime.configure(empty_plan);
+        runtime().configure(empty_plan);
         renderer::MetalRenderer::shared().configure_plan(empty_plan);
         return;
     }
@@ -159,9 +165,9 @@ void java_packs_install() {
                 {
                     std::lock_guard<std::mutex> lock(gPackMutex);
                     gActivePackPath = pathStr;
-                    gOptionsModel.load_from_properties(files.shaders_properties);
-                    gRuntime.uniforms().set_properties(files.shaders_properties);
-                    gRuntime.configure(plan);
+                    options_model().load_from_properties(files.shaders_properties);
+                    runtime().uniforms().set_properties(files.shaders_properties);
+                    runtime().configure(plan);
                     gPackStatus = nameStr + ": running (" + std::to_string(plan.stages.size()) + " stages)";
                 }
                 renderer::MetalRenderer::shared().configure_plan(plan);
