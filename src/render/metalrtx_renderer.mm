@@ -334,8 +334,9 @@ void run_postprocess(id<MTLDevice> device,
         }
     }
 
-    // 3. Bloom bright-pass -> half-res bloomA
-    {
+    // 3. Bloom passes (skip completely when bloom_intensity <= 0.001 to save GPU bandwidth)
+    const bool runBloom = (look.bloom_intensity > 0.001f);
+    if (runBloom) {
         MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = ps.bloomA;
         rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -348,37 +349,36 @@ void run_postprocess(id<MTLDevice> device,
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
         }
-    }
 
-    // 4. Separable Gaussian blur (H: bloomA -> bloomB, V: bloomB -> bloomA)
-    float strideH[2] = { 1.0f / static_cast<float>(ps.bloomA.width), 0.0f };
-    float strideV[2] = { 0.0f, 1.0f / static_cast<float>(ps.bloomA.height) };
-    {
-        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = ps.bloomB;
-        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-        if (enc) {
-            [enc setRenderPipelineState:ps.blurPso];
-            [enc setFragmentTexture:ps.bloomA atIndex:0];
-            [enc setFragmentBytes:strideH length:sizeof(strideH) atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [enc endEncoding];
+        float strideH[2] = { 1.0f / static_cast<float>(ps.bloomA.width), 0.0f };
+        float strideV[2] = { 0.0f, 1.0f / static_cast<float>(ps.bloomA.height) };
+        {
+            MTLRenderPassDescriptor* brpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            brpd.colorAttachments[0].texture = ps.bloomB;
+            brpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            brpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> benc = [cmd renderCommandEncoderWithDescriptor:brpd];
+            if (benc) {
+                [benc setRenderPipelineState:ps.blurPso];
+                [benc setFragmentTexture:ps.bloomA atIndex:0];
+                [benc setFragmentBytes:strideH length:sizeof(strideH) atIndex:0];
+                [benc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [benc endEncoding];
+            }
         }
-    }
-    {
-        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = ps.bloomA;
-        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-        if (enc) {
-            [enc setRenderPipelineState:ps.blurPso];
-            [enc setFragmentTexture:ps.bloomB atIndex:0];
-            [enc setFragmentBytes:strideV length:sizeof(strideV) atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [enc endEncoding];
+        {
+            MTLRenderPassDescriptor* brpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            brpd.colorAttachments[0].texture = ps.bloomA;
+            brpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            brpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> benc = [cmd renderCommandEncoderWithDescriptor:brpd];
+            if (benc) {
+                [benc setRenderPipelineState:ps.blurPso];
+                [benc setFragmentTexture:ps.bloomB atIndex:0];
+                [benc setFragmentBytes:strideV length:sizeof(strideV) atIndex:0];
+                [benc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [benc endEncoding];
+            }
         }
     }
 

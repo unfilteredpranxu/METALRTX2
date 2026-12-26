@@ -122,6 +122,20 @@ void IrisUniforms::update_frame(const FrameInputs& in) {
     gpu_.cameraPosition[2] = in.camera_pos[2];
     gpu_.cameraPosition[3] = 0.0f;
 
+    // Use std::floor (NOT (int) truncation!) so negative coords stay in [0, 1)
+    const float cellX = std::floor(in.camera_pos[0]);
+    const float cellY = std::floor(in.camera_pos[1]);
+    const float cellZ = std::floor(in.camera_pos[2]);
+    const double wrappedTicks = std::fmod(static_cast<double>(gpu_.frameTimeCounter) * 20.0, 131072.0);
+    gpu_.rainCamera[0] = in.camera_pos[0] - cellX;
+    gpu_.rainCamera[1] = in.camera_pos[1] - cellY;
+    gpu_.rainCamera[2] = in.camera_pos[2] - cellZ;
+    gpu_.rainCamera[3] = static_cast<float>(wrappedTicks);
+    gpu_.rainCell[0] = cellX;
+    gpu_.rainCell[1] = cellY;
+    gpu_.rainCell[2] = cellZ;
+    gpu_.rainCell[3] = in.rain_strength;
+
     gpu_.skyColor[0] = in.sky_color[0];
     gpu_.skyColor[1] = in.sky_color[1];
     gpu_.skyColor[2] = in.sky_color[2];

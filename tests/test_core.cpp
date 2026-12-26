@@ -317,8 +317,20 @@ void test_directives_uniforms_and_legacy_glsl() {
     assert(approx(g.gbufferModelViewInverse[12], -10.0f));
     assert(approx(g.aspectRatio, 1920.0f / 1080.0f));
     assert(g.frameCounter == 1);
-    assert(g.wetness > 0.0f);
+    assert(approx(g.wetness, 0.8f * (1.0f / 60.0f) * 0.25f));
     assert(approx(g.shadowDistance, 192.0f));
+
+    // Verify negative-coordinate rain cell/camera split uses floor(), not (int) truncation
+    fi.camera_pos[0] = -0.2f;
+    fi.camera_pos[1] = -12.75f;
+    fi.camera_pos[2] = -5.7f;
+    u.update_frame(fi);
+    assert(approx(u.gpu_uniforms().rainCell[0], -1.0f));
+    assert(approx(u.gpu_uniforms().rainCell[1], -13.0f));
+    assert(approx(u.gpu_uniforms().rainCell[2], -6.0f));
+    assert(approx(u.gpu_uniforms().rainCamera[0], 0.8f));
+    assert(approx(u.gpu_uniforms().rainCamera[1], 0.25f));
+    assert(approx(u.gpu_uniforms().rainCamera[2], 0.3f));
 }
 
 } // namespace

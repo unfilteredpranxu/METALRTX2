@@ -65,6 +65,8 @@ const char* kUniformBlockHeader =
     "    float sunPathRotation;\n"
     "    float shadowDistance;\n"
     "    float _ml_pad0;\n"
+    "    vec4 rainCamera;\n"
+    "    vec4 rainCell;\n"
     "};\n";
 
 std::string build_vertex_compat_header(const std::string& src) {

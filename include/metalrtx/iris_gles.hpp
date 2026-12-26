@@ -48,6 +48,10 @@ struct alignas(16) IrisFrameUniforms {
     float sunPathRotation;
     float shadowDistance;
     float _pad0;
+
+    // Rain camera/cell split using floor() so negative X/Y/Z coordinates stay in [0, 1)
+    float rainCamera[4]; // (fracX, fracY, fracZ, wrappedTicks)
+    float rainCell[4];   // (floorX, floorY, floorZ, rainStrength)
 };
 
 static_assert(sizeof(IrisFrameUniforms) % 16 == 0, "IrisFrameUniforms must be 16-byte aligned");
