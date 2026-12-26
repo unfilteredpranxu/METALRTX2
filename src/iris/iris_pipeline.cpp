@@ -289,7 +289,31 @@ IrisPipelinePlan plan_pipeline(const IrisFiles& files, int dimension) {
         }
 
         std::string toggle_key = "program." + name + ".enabled";
+        std::string dim_toggle_key = std::string("program.") + dimension_subdir(dimension) + name + ".enabled";
         spec.enabled = files.shaders_properties.get_bool(toggle_key, true);
+        if (files.shaders_properties.has(dim_toggle_key)) {
+            std::string expr = files.shaders_properties.get(dim_toggle_key);
+            if (expr == "false" || expr == "0") {
+                spec.enabled = false;
+            } else if (expr == "MULTICOLORED_BLOCKLIGHT") {
+                // Only enable MCBL compute passes when MULTICOLORED_BLOCKLIGHT is actually defined (uncommented).
+                std::string settings_txt;
+                bool enabled_mcbl = false;
+                if (files.read_file("lib/settings.glsl", settings_txt)) {
+                    std::istringstream ss(settings_txt);
+                    std::string sl;
+                    while (std::getline(ss, sl)) {
+                        size_t ws = 0;
+                        while (ws < sl.size() && std::isspace(static_cast<unsigned char>(sl[ws]))) ++ws;
+                        if (sl.compare(ws, 31, "#define MULTICOLORED_BLOCKLIGHT") == 0) {
+                            enabled_mcbl = true;
+                            break;
+                        }
+                    }
+                }
+                spec.enabled = enabled_mcbl;
+            }
+        }
         plan.stages.push_back(std::move(spec));
     }
 

@@ -181,7 +181,14 @@ void hooked_new_pipeline_state_async(id self,
 id hooked_new_depth_state(id self, SEL _cmd, MTLDepthStencilDescriptor* desc) {
     using Fn = id (*)(id, SEL, MTLDepthStencilDescriptor*);
     auto orig = reinterpret_cast<Fn>(state().newDepthStencilState.original_for(self));
-    return orig ? orig(self, _cmd, desc) : nil;
+    id dss = orig ? orig(self, _cmd, desc) : nil;
+    if (dss && desc) {
+        objc_setAssociatedObject(dss,
+                                 &game::kDepthWriteKey,
+                                 @(desc.depthWriteEnabled),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return dss;
 }
 
 id hooked_new_texture(id self, SEL _cmd, MTLTextureDescriptor* desc) {

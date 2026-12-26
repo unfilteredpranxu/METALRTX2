@@ -33,6 +33,7 @@ bool is_float_only_builtin(const std::string& name) {
         "floor", "ceil", "fract", "mod", "step", "smoothstep",
         "mix", "clamp", "min", "max", "sign", "abs",
         "normalize", "length", "distance", "dot", "reflect", "refract",
+        "textureLod",
     };
     return kFns.count(name) != 0;
 }
@@ -360,10 +361,11 @@ std::string inject_fixed_function_stubs(const std::string& glsl_source) {
         size_t nl = body.find('\n', ls);
         size_t le = (nl == std::string::npos) ? body.size() : (nl + 1);
         size_t ws = ls;
-        while (ws < le && (body[ws] == ' ' || body[ws] == '\t')) ++ws;
+        while (ws < le && (body[ws] == ' ' || body[ws] == '\t' || body[ws] == '\r')) ++ws;
         if (body.compare(ws, 8, "#version") == 0 ||
             body.compare(ws, 9, "precision") == 0 ||
-            body.compare(ws, 10, "#extension") == 0) {
+            body.compare(ws, 10, "#extension") == 0 ||
+            body.compare(ws, 7, "#pragma") == 0) {
             insert_at = le;
             ls = le;
         } else {

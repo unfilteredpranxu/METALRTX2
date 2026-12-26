@@ -61,19 +61,32 @@ void classify_text(NSString* text, MetalRTXFacts* facts) {
     if ([lower containsString:@"terrain"] || [lower containsString:@"renderchunk"] || [lower containsString:@"chunk"]) {
         facts.isTerrain = YES;
     }
-    if ([lower containsString:@"water"] || [lower containsString:@"portal"] || [lower containsString:@"translucent"]) {
+    if ([lower containsString:@"cutout"] || [lower containsString:@"alpha_test"] ||
+        [lower containsString:@"alphatest"] || [lower containsString:@"alphacut"] ||
+        [lower containsString:@"foliage"] || [lower containsString:@"leaves"]) {
+        facts.isCutout = YES;
+    }
+    if ([lower containsString:@"water"] || [lower containsString:@"portal"] ||
+        [lower containsString:@"translucent"] || [lower containsString:@"glass"] ||
+        [lower containsString:@"ice"]) {
         facts.isWater = YES;
     }
-    if ([lower containsString:@"weather"] || [lower containsString:@"rain"]) {
+    if ([lower containsString:@"weather"] || [lower containsString:@"rain"] || [lower containsString:@"snow"]) {
         facts.isWeather = YES;
     }
-    if ([lower containsString:@"sky"] || [lower containsString:@"sun_moon"] || [lower containsString:@"cloud"]) {
+    if ([lower containsString:@"sky"] || [lower containsString:@"sun_moon"] ||
+        [lower containsString:@"cloud"] || [lower containsString:@"stars"]) {
         facts.isSky = YES;
     }
-    if ([lower containsString:@"entity"] || [lower containsString:@"actor"] || [lower containsString:@"mob"]) {
+    if ([lower containsString:@"entity"] || [lower containsString:@"actor"] ||
+        [lower containsString:@"mob"] || [lower containsString:@"player"] ||
+        [lower containsString:@"armor"] || [lower containsString:@"banner"] ||
+        [lower containsString:@"chest"] || [lower containsString:@"sign"] ||
+        [lower containsString:@"skull"] || [lower containsString:@"bed"]) {
         facts.isEntity = YES;
     }
-    if ([lower containsString:@"firstperson"] || [lower containsString:@"held"] || [lower containsString:@"hand"]) {
+    if ([lower containsString:@"firstperson"] || [lower containsString:@"held"] ||
+        [lower containsString:@"hand"] || [lower containsString:@"item_in_hand"]) {
         facts.isHand = YES;
     }
 }
@@ -103,7 +116,8 @@ void extract_mtl_u_layout(MTLStructType* st, NSUInteger slot, MetalRTXFacts* fac
         facts.fogColorOffset = fcOff;
         facts.fogControlOffset = fctrlOff;
         facts.viewPosTimeOffset = vpOff;
-        facts.isTerrain = YES;
+        // Do NOT force isTerrain = YES unconditionally; entities, water, cutout,
+        // and hand pipelines also bind _mtl_u!
 
         static std::atomic<int> sLoggedLayouts{0};
         if (sLoggedLayouts.fetch_add(1) < 6) {
@@ -220,7 +234,18 @@ void tag_pipeline_state(id<MTLRenderPipelineState> pso,
     classify_text(desc.label, facts);
     classify_text(desc.vertexFunction.name, facts);
     classify_text(desc.fragmentFunction.name, facts);
+    facts.isBlended = desc.colorAttachments[0].isBlendingEnabled;
     classify_reflection(reflection, facts);
+
+    // Infer bucket when reflection flags alone are generic (_mtl_u without explicit label).
+    if (!facts.isEntity && !facts.isSky && !facts.isWeather && !facts.isHand &&
+        !(facts.bedrockFlags & metalrtx_iris::BedrockFlagUiOrGlyph)) {
+        if (facts.isBlended && !facts.isCutout) {
+            facts.isWater = YES;
+        } else if (facts.hasLiveCameraLayout) {
+            facts.isTerrain = YES;
+        }
+    }
 
     objc_setAssociatedObject(pso, &kFactsKey, facts, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }

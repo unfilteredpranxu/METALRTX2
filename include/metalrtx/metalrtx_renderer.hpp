@@ -44,6 +44,8 @@ public:
     /// Reads the cached postprocess look values (never queries CFPrefs per frame).
     void current_look_values(float& exposure, float& bloom, float& saturation,
                              float& contrast, float& vignette) const;
+    /// Returns counts of Iris passes successfully compiled to MSL vs total attempted.
+    void get_iris_compile_counts(int& out_ok, int& out_total) const;
     void ensure_targets(NSUInteger width, NSUInteger height);
 
     /// Compiles and caches vertex+fragment MSL (single source) into an MTLRenderPipelineState.
@@ -117,6 +119,7 @@ private:
     NSMutableDictionary<NSString*, id<MTLComputePipelineState>>* compute_cache_ = nil;
     std::unordered_map<std::string, CachedIrisPassProgram> translated_pass_cache_;
     std::unordered_map<std::string, CachedIrisPassProgram> translated_world_cache_;
+    std::unordered_map<std::string, CachedIrisPassProgram> translated_compute_cache_;
 };
 
 } // namespace metalrtx::renderer

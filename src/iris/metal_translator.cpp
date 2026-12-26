@@ -238,7 +238,8 @@ PackedUniformBlock pack_loose_uniforms_to_std140(const std::string& glsl_source,
     std::ostringstream ubo;
     ubo << "layout(std140, binding = " << binding_index << ") uniform MLPlainUniforms {\n";
     for (const auto& f : res.fields) {
-        ubo << "    highp " << f.type << " " << f.name;
+        const bool is_bool = (f.type == "bool" || f.type == "bvec2" || f.type == "bvec3" || f.type == "bvec4");
+        ubo << "    " << (is_bool ? "" : "highp ") << f.type << " " << f.name;
         if (f.array_len > 1) ubo << "[" << f.array_len << "]";
         ubo << ";\n";
     }

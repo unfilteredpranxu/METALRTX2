@@ -50,7 +50,7 @@ const std::unordered_set<std::string>& iris_ubo_field_names() {
         "viewWidth", "viewHeight", "aspectRatio",
         "near", "far", "fogStart", "fogEnd",
         "rainStrength", "wetness", "frameTime", "frameTimeCounter",
-        "worldTime", "frameCounter", "sunPathRotation", "shadowDistance",
+        "worldTime", "frameCounter",
         "rainCamera", "rainCell",
         "cameraPositionFract", "previousCameraPositionFract",
         "cameraPositionInt", "previousCameraPositionInt",
@@ -196,7 +196,7 @@ bool is_duplicate_iris_attr_decl(const std::string& trimmed) {
     std::string type = take_word();
     if (type != "vec2" && type != "vec3" && type != "vec4") return false;
     std::string name = take_word();
-    if (name != "mc_Entity" && name != "at_tangent" && name != "at_midBlock") return false;
+    if (name != "mc_Entity" && name != "at_tangent" && name != "at_midBlock" && name != "mc_midTexCoord") return false;
     i = skip_ws(trimmed, i);
     return i < trimmed.size() && trimmed[i] == ';';
 }
@@ -205,7 +205,46 @@ bool is_sampler_type(const std::string& t) {
     return t == "sampler2D" || t == "sampler3D" || t == "samplerCube" ||
            t == "sampler2DShadow" || t == "samplerBuffer" ||
            t == "isampler2D" || t == "isampler3D" || t == "isamplerCube" ||
-           t == "usampler2D" || t == "usampler3D" || t == "usamplerCube";
+           t == "usampler2D" || t == "usampler3D" || t == "usamplerCube" ||
+           t == "image2D" || t == "image3D" ||
+           t == "iimage2D" || t == "iimage3D" ||
+           t == "uimage2D" || t == "uimage3D";
+}
+
+bool is_image_type(const std::string& t) {
+    return t == "image2D" || t == "image3D" ||
+           t == "iimage2D" || t == "iimage3D" ||
+           t == "uimage2D" || t == "uimage3D";
+}
+
+// Renames identifier `texture` -> `ml_texture` when NOT immediately followed by '(',
+// because GLSL 120 packs commonly declare `uniform sampler2D texture;`.
+std::string rename_texture_var(const std::string& src) {
+    const size_t len = 7;
+    size_t pos = src.find("texture");
+    if (pos == std::string::npos) return src;
+    std::string out;
+    out.reserve(src.size() + 8);
+    size_t prev = 0;
+    while (pos != std::string::npos) {
+        bool left_ok = (pos == 0) || !is_ident_char(static_cast<unsigned char>(src[pos - 1]));
+        size_t after = pos + len;
+        bool right_ok = (after == src.size()) || !is_ident_char(static_cast<unsigned char>(src[after]));
+        size_t next_nw = skip_ws(src, after);
+        bool is_call = (next_nw < src.size() && src[next_nw] == '(');
+        if (left_ok && right_ok && !is_call) {
+            out.append(src, prev, pos - prev);
+            out.append("ml_texture");
+            prev = after;
+            pos = src.find("texture", after);
+        } else {
+            out.append(src, prev, pos + 1 - prev);
+            prev = pos + 1;
+            pos = src.find("texture", prev);
+        }
+    }
+    out.append(src, prev, src.size() - prev);
+    return out;
 }
 
 bool is_value_uniform_type(const std::string& t) {
@@ -229,11 +268,13 @@ bool is_unsupported_desktop_extension(const std::string& trimmed) {
            trimmed.find("GL_ATI_") != std::string::npos;
 }
 
-// Parses "uniform [prec] <type> <name1>[, <name2> ...];" (handles comma lists & simple initializers).
+// Parses "[memqual...] uniform [prec] <type> <name1>[, <name2> ...];"
 bool parse_uniform_decl_list(const std::string& trimmed,
                              std::string& out_type,
+                             std::string& out_memqual,
                              std::vector<std::string>& out_names) {
     out_names.clear();
+    out_memqual.clear();
     if (trimmed.compare(0, 6, "layout") == 0) return false;
     size_t i = 0;
     auto take_word = [&]() -> std::string {
@@ -242,9 +283,19 @@ bool parse_uniform_decl_list(const std::string& trimmed,
         while (i < trimmed.size() && is_ident_char(static_cast<unsigned char>(trimmed[i]))) ++i;
         return trimmed.substr(s, i - s);
     };
-    if (take_word() != "uniform") return false;
+    auto is_mem_qual = [](const std::string& w) {
+        return w == "readonly" || w == "writeonly" || w == "coherent" ||
+               w == "volatile" || w == "restrict";
+    };
+    std::string tok = take_word();
+    while (is_mem_qual(tok)) {
+        out_memqual += tok + " ";
+        tok = take_word();
+    }
+    if (tok != "uniform") return false;
     std::string type = take_word();
-    if (type == "highp" || type == "mediump" || type == "lowp") {
+    while (is_mem_qual(type) || type == "highp" || type == "mediump" || type == "lowp") {
+        if (is_mem_qual(type)) out_memqual += type + " ";
         type = take_word();
     }
     if (!is_sampler_type(type) && !is_value_uniform_type(type)) return false;
@@ -392,14 +443,14 @@ const char* kUniformBlockHeader =
     "    mat4 shadowModelViewInverse;\n"
     "    mat4 shadowProjection;\n"
     "    mat4 shadowProjectionInverse;\n"
-    "    vec4 sunPosition;\n"
-    "    vec4 moonPosition;\n"
-    "    vec4 shadowLightPosition;\n"
-    "    vec4 upPosition;\n"
-    "    vec4 cameraPosition;\n"
-    "    vec4 previousCameraPosition;\n"
-    "    vec4 skyColor;\n"
-    "    vec4 fogColor;\n"
+    "    vec3 sunPosition; float _ml_pad_sun;\n"
+    "    vec3 moonPosition; float _ml_pad_moon;\n"
+    "    vec3 shadowLightPosition; float _ml_pad_slight;\n"
+    "    vec3 upPosition; float _ml_pad_up;\n"
+    "    vec3 cameraPosition; float _ml_pad_cam;\n"
+    "    vec3 previousCameraPosition; float _ml_pad_pcam;\n"
+    "    vec3 skyColor; float _ml_pad_sky;\n"
+    "    vec3 fogColor; float _ml_pad_fog;\n"
     "    float viewWidth;\n"
     "    float viewHeight;\n"
     "    float aspectRatio;\n"
@@ -413,17 +464,17 @@ const char* kUniformBlockHeader =
     "    float frameTimeCounter;\n"
     "    int worldTime;\n"
     "    int frameCounter;\n"
-    "    float sunPathRotation;\n"
-    "    float shadowDistance;\n"
+    "    float _ml_ubo_sunPathRotation;\n"
+    "    float _ml_ubo_shadowDistance;\n"
     "    float _ml_pad0;\n"
     "    vec4 rainCamera;\n"
     "    vec4 rainCell;\n"
-    "    vec4 cameraPositionFract;\n"
-    "    vec4 previousCameraPositionFract;\n"
-    "    ivec4 cameraPositionInt;\n"
-    "    ivec4 previousCameraPositionInt;\n"
-    "    vec4 playerLookVector;\n"
-    "    vec4 playerBodyVector;\n"
+    "    vec3 cameraPositionFract; float _ml_pad_cpf;\n"
+    "    vec3 previousCameraPositionFract; float _ml_pad_pcpf;\n"
+    "    ivec3 cameraPositionInt; int _ml_pad_cpi;\n"
+    "    ivec3 previousCameraPositionInt; int _ml_pad_pcpi;\n"
+    "    vec3 playerLookVector; float _ml_pad_look;\n"
+    "    vec3 playerBodyVector; float _ml_pad_body;\n"
     "    float sunAngle;\n"
     "    float shadowAngle;\n"
     "    float eyeAltitude;\n"
@@ -474,6 +525,9 @@ std::string build_vertex_compat_header(const std::string& src) {
     if (src.find("at_midBlock") != std::string::npos) {
         h << "layout(location = 7) in vec4 at_midBlock;\n";
     }
+    if (src.find("mc_midTexCoord") != std::string::npos) {
+        h << "layout(location = 8) in vec4 mc_midTexCoord;\n";
+    }
     if (src.find("gl_ModelViewProjectionMatrix") != std::string::npos ||
         src.find("gl_ModelViewMatrix") != std::string::npos ||
         src.find("gl_ProjectionMatrix") != std::string::npos ||
@@ -520,6 +574,30 @@ void configure_iris_preprocessor(GlslPreprocessor& pp,
     pp.define("MC_SHADOW_QUALITY", "1.0");
     pp.define("MC_HAND_DEPTH", "0.125");
     pp.define("MC_LIGHTMAP_SIZE", "16");
+    pp.define("MC_RENDER_STAGE_NONE", "0");
+    pp.define("MC_RENDER_STAGE_SKY", "1");
+    pp.define("MC_RENDER_STAGE_SUNSET", "2");
+    pp.define("MC_RENDER_STAGE_CUSTOM_SKY", "3");
+    pp.define("MC_RENDER_STAGE_SUN", "4");
+    pp.define("MC_RENDER_STAGE_MOON", "5");
+    pp.define("MC_RENDER_STAGE_STARS", "6");
+    pp.define("MC_RENDER_STAGE_VOID", "7");
+    pp.define("MC_RENDER_STAGE_TERRAIN_SOLID", "8");
+    pp.define("MC_RENDER_STAGE_TERRAIN_CUTOUT_MIPPED", "9");
+    pp.define("MC_RENDER_STAGE_TERRAIN_CUTOUT", "10");
+    pp.define("MC_RENDER_STAGE_ENTITIES", "11");
+    pp.define("MC_RENDER_STAGE_BLOCK_ENTITIES", "12");
+    pp.define("MC_RENDER_STAGE_DESTROY", "13");
+    pp.define("MC_RENDER_STAGE_OUTLINE", "14");
+    pp.define("MC_RENDER_STAGE_DEBUG", "15");
+    pp.define("MC_RENDER_STAGE_HAND_SOLID", "16");
+    pp.define("MC_RENDER_STAGE_TERRAIN_TRANSLUCENT", "17");
+    pp.define("MC_RENDER_STAGE_TRIPWIRE", "18");
+    pp.define("MC_RENDER_STAGE_PARTICLES", "19");
+    pp.define("MC_RENDER_STAGE_CLOUDS", "20");
+    pp.define("MC_RENDER_STAGE_RAIN_SNOW", "21");
+    pp.define("MC_RENDER_STAGE_WORLD_BORDER", "22");
+    pp.define("MC_RENDER_STAGE_HAND_TRANSLUCENT", "23");
 
     for (const auto& kv : option_overrides) {
         if (kv.first.empty() || kv.first[0] == '#') continue;
@@ -666,9 +744,22 @@ std::string normalize_glsl_to_320es(const std::string& source,
 
     auto emit_preamble = [&](std::ostringstream& out) {
         out << "#version 320 es\n";
+        out << "#extension GL_EXT_shader_non_constant_global_initializers : enable\n";
+        if (stage == ShaderStage::Compute) {
+            out << "precision highp float;\n";
+            out << "precision highp int;\n";
+            out << "precision highp image2D;\n";
+            out << "precision highp image3D;\n";
+            out << "precision highp sampler2D;\n";
+            out << "precision highp sampler3D;\n";
+        }
         if (stage == ShaderStage::Fragment) {
             out << "precision highp float;\n";
             out << "precision highp int;\n";
+            out << "precision highp sampler2D;\n";
+            out << "precision highp sampler2DShadow;\n";
+            out << "precision highp sampler3D;\n";
+            out << "precision highp samplerCube;\n";
             if (uses_frag_color && source.find("ml_frag_color") == std::string::npos) {
                 out << "layout(location = 0) out vec4 ml_frag_color;\n";
             }
@@ -695,7 +786,8 @@ std::string normalize_glsl_to_320es(const std::string& source,
     std::istringstream iss(source);
     std::string line;
     std::ostringstream out;
-    bool emitted_version = false;
+    // Always emit #version 320 es at byte 0 before any comments, newlines, or #defines.
+    emit_preamble(out);
     uint32_t next_sampler_binding = 0;
     uint32_t next_varying_loc = 0;
     if (fixed_varying_locations) {
@@ -704,6 +796,8 @@ std::string normalize_glsl_to_320es(const std::string& source,
         }
     }
     const auto& ubo_fields = iris_ubo_field_names();
+    std::unordered_set<std::string> seen_samplers;
+    std::unordered_set<std::string> seen_loose_uniforms;
 
     while (std::getline(iss, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -712,21 +806,16 @@ std::string normalize_glsl_to_320es(const std::string& source,
         std::string trimmed = line.substr(first_non_ws);
 
         if (trimmed.compare(0, 8, "#version") == 0) {
-            if (!emitted_version) {
-                emit_preamble(out);
-                emitted_version = true;
-            }
             continue;
         }
 
         if (is_unsupported_desktop_extension(trimmed)) {
             continue;
         }
-        // Ignore raw "flat"/"smooth" only when needed; preserve layout-qualified lines untouched.
-
-        if (!emitted_version && !trimmed.empty() && trimmed[0] != '#') {
-            emit_preamble(out);
-            emitted_version = true;
+        // Preserve #extension/#pragma lines verbatim after #version.
+        if (!trimmed.empty() && trimmed[0] == '#') {
+            out << trimmed << '\n';
+            continue;
         }
 
         if (stage == ShaderStage::Vertex && is_duplicate_iris_attr_decl(trimmed)) {
@@ -734,32 +823,49 @@ std::string normalize_glsl_to_320es(const std::string& source,
         }
 
         // Deduplicate loose uniforms already provided by MLIrisUniforms UBO, split
-        // comma-separated declarations, and inject explicit layout(binding = N) on samplers.
+        // comma-separated declarations, and inject explicit layout(binding = N) on samplers/images.
         {
-            std::string utype;
+            std::string utype, umemqual;
             std::vector<std::string> unames;
-            if (parse_uniform_decl_list(trimmed, utype, unames)) {
+            if (parse_uniform_decl_list(trimmed, utype, umemqual, unames)) {
                 bool handled_any = false;
                 bool kept_all = true;
                 std::ostringstream emitted;
-                for (const auto& uname : unames) {
+                for (const auto& orig_uname : unames) {
+                    const std::string uname = (orig_uname == "texture") ? "ml_texture" : orig_uname;
                     if (uses_ubo_ref && ubo_fields.find(uname) != ubo_fields.end()) {
                         handled_any = true;
                         continue; // already inside MLIrisUniforms
                     }
                     if (is_sampler_type(utype)) {
+                        if (!seen_samplers.insert(uname).second) {
+                            handled_any = true;
+                            continue; // deduplicate repeated sampler across #includes
+                        }
                         uint32_t bind = next_sampler_binding++;
                         if (out_bindings) {
-                            SamplerBinding sb = classify_iris_sampler(uname, bind);
+                            SamplerBinding sb = classify_iris_sampler(orig_uname, bind);
                             sb.is_shadow_sampler = (utype == "sampler2DShadow");
                             out_bindings->push_back(std::move(sb));
                         }
-                        emitted << "layout(binding = " << bind << ") uniform highp " << utype << " " << uname << ";\n";
+                        if (is_image_type(utype)) {
+                            emitted << "layout(rgba16f, binding = " << bind << ") " << umemqual
+                                    << "uniform highp " << utype << " " << uname << ";\n";
+                        } else {
+                            emitted << "layout(binding = " << bind << ") uniform highp "
+                                    << utype << " " << uname << ";\n";
+                        }
                         handled_any = true;
                     } else if (unames.size() > 1 || trimmed.find('=') != std::string::npos) {
-                        emitted << "uniform " << utype << " " << uname << ";\n";
+                        if (seen_loose_uniforms.insert(uname).second) {
+                            emitted << "uniform " << utype << " " << uname << ";\n";
+                        }
                         handled_any = true;
                     } else {
+                        if (!seen_loose_uniforms.insert(uname).second) {
+                            handled_any = true;
+                            continue;
+                        }
                         kept_all = false;
                     }
                 }
@@ -850,6 +956,7 @@ std::string normalize_glsl_to_320es(const std::string& source,
             line = replace_ident(line, "gl_BackSecondaryColor", "vec4(0.0)");
         }
 
+        line = rename_texture_var(line);
         line = replace_call_name(line, "texture2DGradARB", "textureGrad");
         line = replace_call_name(line, "texture2DGrad", "textureGrad");
         line = replace_call_name(line, "texture2DProjLod", "textureProjLod");
@@ -865,6 +972,27 @@ std::string normalize_glsl_to_320es(const std::string& source,
         line = replace_call_name(line, "texture2D", "texture");
         line = replace_call_name(line, "textureCube", "texture");
         line = replace_call_name(line, "shadow2D", "texture");
+        // Strip legacy scalar swizzle (.z/.x/.r) from sampler2DShadow texture() calls
+        // AFTER shadow2D -> texture conversion so composite.fsh/gbuffers_*.fsh compile cleanly.
+        for (const char* sname : { "shadowtex0", "shadowtex1", "shadowtex" }) {
+            size_t sp = 0;
+            std::string pat = std::string("texture(") + sname + ",";
+            while ((sp = line.find(pat, sp)) != std::string::npos) {
+                int depth = 1;
+                size_t k = sp + 8;
+                while (k < line.size() && depth > 0) {
+                    if (line[k] == '(') ++depth;
+                    else if (line[k] == ')') --depth;
+                    ++k;
+                }
+                if (depth == 0 && k + 1 < line.size() && line[k] == '.' &&
+                    (line[k + 1] == 'z' || line[k + 1] == 'x' || line[k + 1] == 'r') &&
+                    (k + 2 >= line.size() || !is_ident_char(static_cast<unsigned char>(line[k + 2])))) {
+                    line.erase(k, 2);
+                }
+                sp = k;
+            }
+        }
 
         out << line << '\n';
     }
@@ -915,7 +1043,13 @@ bool translate_iris_shader(const std::string& raw_source,
     if (stage == ShaderStage::Vertex) lang = EShLangVertex;
     else if (stage == ShaderStage::Compute) lang = EShLangCompute;
 
-    const std::string& glsl_for_spv = packed.modified ? packed.rewritten_glsl : out_shader.glsl_es_source;
+    // Compile through desktop GLSL 450 core -> SPIR-V -> iOS Metal 2.4 MSL so
+    // standard Iris/OptiFine implicit int->float conversions work cleanly without
+    // per-pack string hacks, while keeping out_shader.glsl_es_source as 320 es.
+    std::string glsl_for_spv = packed.modified ? packed.rewritten_glsl : out_shader.glsl_es_source;
+    if (glsl_for_spv.compare(0, 15, "#version 320 es") == 0) {
+        glsl_for_spv.replace(0, 15, "#version 450 core");
+    }
 
     glslang::TShader shader(lang);
     const char* src_ptr = glsl_for_spv.c_str();
@@ -925,7 +1059,7 @@ bool translate_iris_shader(const std::string& raw_source,
     shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
 
     EShMessages msgs = static_cast<EShMessages>(EShMsgSpvRules | EShMsgVulkanRules);
-    if (!shader.parse(GetDefaultResources(), 320, EEsProfile, false, false, msgs)) {
+    if (!shader.parse(GetDefaultResources(), 450, ECoreProfile, false, false, msgs)) {
         error_out = filename + ": glslang parse failed: " + shader.getInfoLog();
         return false;
     }

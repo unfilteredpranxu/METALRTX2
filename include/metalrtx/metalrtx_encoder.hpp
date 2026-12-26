@@ -29,6 +29,8 @@ struct BufferSlot {
 
 /// Associated-object key used by setRenderPipelineState: to retrieve MetalRTXFacts.
 extern const char kFactsKey;
+/// Associated-object key storing NSNumber(BOOL) depthWriteEnabled on MTLDepthStencilState.
+extern const char kDepthWriteKey;
 
 /// Shared bounded per-frame draw ledger populated by MetalRTXEncoder.
 FrameDrawLedger& frame_draw_ledger();
@@ -51,11 +53,13 @@ void tag_pipeline_state(id<MTLRenderPipelineState> pso,
 @interface MetalRTXFacts : NSObject
 @property (nonatomic, copy, nullable) NSString* label;
 @property (nonatomic, assign) BOOL isTerrain;
+@property (nonatomic, assign) BOOL isCutout;
 @property (nonatomic, assign) BOOL isSky;
 @property (nonatomic, assign) BOOL isWater;
 @property (nonatomic, assign) BOOL isWeather;
 @property (nonatomic, assign) BOOL isHand;
 @property (nonatomic, assign) BOOL isEntity;
+@property (nonatomic, assign) BOOL isBlended;
 @property (nonatomic, assign) uint32_t bedrockFlags;
 @property (nonatomic, assign) NSInteger primaryTextureIndex;
 // Exact Bedrock _mtl_u vertex uniform layout recovered via MTLRenderPipelineReflection

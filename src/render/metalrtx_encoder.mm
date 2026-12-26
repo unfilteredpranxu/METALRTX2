@@ -8,6 +8,7 @@
 
 namespace metalrtx::game {
 const char kFactsKey = 0;
+const char kDepthWriteKey = 0;
 
 FrameDrawLedger& frame_draw_ledger() {
     static FrameDrawLedger instance;
@@ -70,6 +71,14 @@ static void extract_live_camera(const uint8_t* base, size_t len, MetalRTXFacts* 
         obs.inv_translation_hint[0] = -vp[0];
         obs.inv_translation_hint[1] = -vp[1];
         obs.inv_translation_hint[2] = -vp[2];
+    } else {
+        // Derive camera position directly from column-major rigid view matrix (R^T * t)
+        // when ViewPositionAndTime is absent from _mtl_u (ViewPosTime=-1).
+        const float* mv = obs.model_view;
+        const float tx = mv[12], ty = mv[13], tz = mv[14];
+        obs.inv_translation_hint[0] = mv[0] * tx + mv[1] * ty + mv[2] * tz;
+        obs.inv_translation_hint[1] = mv[4] * tx + mv[5] * ty + mv[6] * tz;
+        obs.inv_translation_hint[2] = mv[8] * tx + mv[9] * ty + mv[10] * tz;
     }
 
     std::lock_guard<std::mutex> lock(live_cam_mutex());
@@ -103,6 +112,7 @@ constexpr NSUInteger kMaxSamplerSlots = 16;
     MetalRTXFacts* _currentFacts;
     id<MTLRenderPipelineState> _pipelineState;
     id<MTLDepthStencilState> _depthStencilState;
+    BOOL _depthWriteEnabled;
 
     std::vector<MTLViewport> _viewports;
     std::vector<MTLScissorRect> _scissors;
@@ -195,6 +205,10 @@ constexpr NSUInteger kMaxSamplerSlots = 16;
 
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState {
     _depthStencilState = depthStencilState;
+    NSNumber* dw = depthStencilState
+        ? objc_getAssociatedObject(depthStencilState, &metalrtx::game::kDepthWriteKey)
+        : nil;
+    _depthWriteEnabled = dw ? [dw boolValue] : YES;
     [_realEncoder setDepthStencilState:depthStencilState];
 }
 
@@ -442,6 +456,8 @@ constexpr NSUInteger kMaxSamplerSlots = 16;
                 }
             }
         }
+        const bool depthWrite = (_depthWriteEnabled == YES);
+        const bool blended = (_currentFacts.isBlended == YES) || (_currentFacts.isWater == YES);
         auto bucket = metalrtx::game::classify_draw_bucket(
             _currentFacts.isTerrain == YES,
             _currentFacts.isWater == YES,
@@ -450,8 +466,11 @@ constexpr NSUInteger kMaxSamplerSlots = 16;
             _currentFacts.isHand == YES,
             _currentFacts.isEntity == YES,
             _currentFacts.bedrockFlags,
-            true,
-            _currentFacts.isWater == YES);
+            depthWrite,
+            blended);
+        if (_currentFacts.isCutout && bucket == metalrtx::game::DrawBucket::OpaqueTerrain) {
+            bucket = metalrtx::game::DrawBucket::CutoutTerrain;
+        }
         metalrtx::game::CapturedDrawMeta meta{};
         meta.bucket = bucket;
         meta.vertex_or_index_count = static_cast<uint32_t>(std::min<NSUInteger>(draw.count, UINT32_MAX));

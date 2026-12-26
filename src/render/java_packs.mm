@@ -64,8 +64,20 @@ NSArray<NSString*>* list_installed_packs() {
 }
 
 NSString* java_pack_status() {
-    std::lock_guard<std::mutex> lock(gPackMutex);
-    return [NSString stringWithUTF8String:gPackStatus.c_str()] ?: @"Idle";
+    std::string base;
+    {
+        std::lock_guard<std::mutex> lock(gPackMutex);
+        base = gPackStatus;
+    }
+    int ok = 0, total = 0;
+    renderer::MetalRenderer::shared().get_iris_compile_counts(ok, total);
+    if (total > 0) {
+        size_t colon = base.find(':');
+        std::string prefix = (colon != std::string::npos) ? base.substr(0, colon) : base;
+        std::string msg = prefix + ": compiled " + std::to_string(ok) + "/" + std::to_string(total);
+        return [NSString stringWithUTF8String:msg.c_str()] ?: @"Idle";
+    }
+    return [NSString stringWithUTF8String:base.c_str()] ?: @"Idle";
 }
 
 NSArray<NSString*>* java_pack_option_lines() {
