@@ -100,7 +100,7 @@ id hooked_new_pipeline_state_refl(id self,
                                   NSError** error) {
     using Fn = id (*)(id, SEL, MTLRenderPipelineDescriptor*, MTLPipelineOption, MTLRenderPipelineReflection**, NSError**);
     auto orig = reinterpret_cast<Fn>(state().newPipelineStateRefl.original_for(self));
-    MTLRenderPipelineReflection* localRefl = nil;
+    MTLRenderPipelineReflection* __autoreleasing localRefl = nil;
     id pso = orig ? orig(self, _cmd, desc, options, reflection ? reflection : &localRefl, error) : nil;
     if (pso && desc) {
         MTLRenderPipelineReflection* usedRefl = reflection ? *reflection : localRefl;
