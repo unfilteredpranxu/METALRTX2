@@ -4,7 +4,9 @@
 #include "metalrtx/metalrtx_renderer.hpp"
 #include "metalrtx/modules.hpp"
 #include "metalrtx/pack_math.hpp"
+#include "metalrtx/shadow_and_world.hpp"
 #import <os/log.h>
+#include <cstring>
 
 namespace metalrtx {
 
@@ -74,10 +76,15 @@ id hooked_render_command_encoder(id self, SEL _cmd, MTLRenderPassDescriptor* des
         return orig(self, _cmd, desc);
     }
 
-    // Preserve depth buffer so post-process / deferred passes can sample scene depth.
+    // Preserve depth buffer so post-process / deferred / composite passes can sample real 3D depth.
     MTLRenderPassDescriptor* copy = [desc copy];
     if (copy.depthAttachment.texture && copy.depthAttachment.storeAction == MTLStoreActionDontCare) {
         copy.depthAttachment.storeAction = MTLStoreActionStore;
+    }
+    if (copy.depthAttachment.texture &&
+        copy.depthAttachment.texture.width >= 256 &&
+        copy.depthAttachment.texture.height >= 256) {
+        renderer::MetalRenderer::shared().set_scene_depth(copy.depthAttachment.texture);
     }
 
     id<MTLRenderCommandEncoder> realEncoder = orig(self, _cmd, copy);
@@ -235,13 +242,35 @@ void run_will_present(id cmdBuf, id<MTLDrawable> drawable) {
         bool hasLiveCam = game::get_live_camera(obs);
         int dim = 0;
         bool underwater = false;
+        float sunDir[3] = { 0.35f, 0.85f, 0.38f };
         if (hasLiveCam) {
             obs.end_sky_drawn = stats.saw_end_sky;
             const auto& fst = sCamTracker.update(obs, inputs);
             dim = static_cast<int>(fst.dimension);
             underwater = fst.underwater;
+            sunDir[0] = fst.sun_dir[0];
+            sunDir[1] = fst.sun_dir[1];
+            sunDir[2] = fst.sun_dir[2];
         }
         game::reset_live_camera_frame();
+
+        // Populate texel-snapped orthographic shadow matrices & derived sky/fog colors.
+        metalrtx_iris::ShadowCameraParams sp{};
+        sp.sun_dir[0] = sunDir[0];
+        sp.sun_dir[1] = sunDir[1];
+        sp.sun_dir[2] = sunDir[2];
+        sp.camera_pos[0] = inputs.camera_pos[0];
+        sp.camera_pos[1] = inputs.camera_pos[1];
+        sp.camera_pos[2] = inputs.camera_pos[2];
+        sp.shadow_distance = 128.0f;
+        sp.shadow_map_resolution = 2048.0f;
+        auto sm = metalrtx_iris::compute_shadow_matrices(sp);
+        std::memcpy(inputs.shadow_model_view, sm.shadow_model_view, sizeof(inputs.shadow_model_view));
+        std::memcpy(inputs.shadow_projection, sm.shadow_projection, sizeof(inputs.shadow_projection));
+        metalrtx_iris::estimate_sky_color(sunDir[1], inputs.rain_strength, inputs.sky_color);
+        if (!hasLiveCam) {
+            metalrtx_iris::estimate_fog_color(inputs.sky_color, dim, underwater, inputs.fog_color);
+        }
 
         NSString* stStr = java_pack_status();
         autolog::maybe_dump_frame_stats(

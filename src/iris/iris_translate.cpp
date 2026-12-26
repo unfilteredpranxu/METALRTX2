@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <sstream>
+#include <unordered_set>
 
 #ifdef METALRTX_HAS_UPSTREAM_SHADERS
 #include <glslang/Public/ShaderLang.h>
@@ -31,7 +32,25 @@ void push_unique(std::vector<std::string>& out, const std::string& name) {
     }
 }
 
-// Replaces standalone identifier tokens (respecting word boundaries).
+const std::unordered_set<std::string>& iris_ubo_field_names() {
+    static const std::unordered_set<std::string> kFields = {
+        "gbufferModelView", "gbufferModelViewInverse",
+        "gbufferProjection", "gbufferProjectionInverse",
+        "gbufferPreviousModelView", "gbufferPreviousProjection",
+        "shadowModelView", "shadowModelViewInverse",
+        "shadowProjection", "shadowProjectionInverse",
+        "sunPosition", "moonPosition", "shadowLightPosition", "upPosition",
+        "cameraPosition", "previousCameraPosition",
+        "skyColor", "fogColor",
+        "viewWidth", "viewHeight", "aspectRatio",
+        "near", "far", "fogStart", "fogEnd",
+        "rainStrength", "wetness", "frameTime", "frameTimeCounter",
+        "worldTime", "frameCounter", "sunPathRotation", "shadowDistance",
+        "rainCamera", "rainCell",
+    };
+    return kFields;
+}
+
 std::string replace_ident(const std::string& src, const char* from, const char* to) {
     const size_t from_len = std::char_traits<char>::length(from);
     size_t pos = src.find(from);
@@ -59,7 +78,6 @@ std::string replace_ident(const std::string& src, const char* from, const char* 
     return out;
 }
 
-// Replaces "ident[index]" (with optional whitespace inside brackets).
 std::string replace_indexed_ident(const std::string& src,
                                   const char* ident,
                                   const char* out_prefix,
@@ -98,7 +116,6 @@ std::string replace_indexed_ident(const std::string& src,
     return out;
 }
 
-// Replaces "ftransform()" (with optional whitespace) with "(ml_MVP * ml_vertex)".
 std::string replace_ftransform(const std::string& src) {
     const char* key = "ftransform";
     const size_t klen = 10;
@@ -128,7 +145,6 @@ std::string replace_ftransform(const std::string& src) {
     return out;
 }
 
-// Replaces standalone legacy sampler calls like "texture2D(" -> "texture(".
 std::string replace_call_name(const std::string& src, const char* from, const char* to) {
     const size_t from_len = std::char_traits<char>::length(from);
     size_t pos = src.find(from);
@@ -190,6 +206,72 @@ bool is_value_uniform_type(const std::string& t) {
            t == "mat2x2" || t == "mat2x3" || t == "mat2x4" ||
            t == "mat3x2" || t == "mat3x3" || t == "mat3x4" ||
            t == "mat4x2" || t == "mat4x3" || t == "mat4x4";
+}
+
+bool is_unsupported_desktop_extension(const std::string& trimmed) {
+    if (trimmed.compare(0, 10, "#extension") != 0) return false;
+    return trimmed.find("GL_ARB_") != std::string::npos ||
+           trimmed.find("GL_EXT_gpu_shader4") != std::string::npos ||
+           trimmed.find("GL_EXT_texture_array") != std::string::npos ||
+           trimmed.find("GL_NV_") != std::string::npos ||
+           trimmed.find("GL_ATI_") != std::string::npos;
+}
+
+// Parses a simple "uniform [prec] <type> <name>;" line.
+bool parse_uniform_decl(const std::string& trimmed,
+                        std::string& out_type,
+                        std::string& out_name) {
+    if (trimmed.compare(0, 6, "layout") == 0) return false;
+    size_t i = 0;
+    auto take_word = [&]() -> std::string {
+        i = skip_ws(trimmed, i);
+        size_t s = i;
+        while (i < trimmed.size() && is_ident_char(static_cast<unsigned char>(trimmed[i]))) ++i;
+        return trimmed.substr(s, i - s);
+    };
+    if (take_word() != "uniform") return false;
+    std::string type = take_word();
+    if (type == "highp" || type == "mediump" || type == "lowp") {
+        type = take_word();
+    }
+    std::string name = take_word();
+    if (name.empty()) return false;
+    i = skip_ws(trimmed, i);
+    if (i >= trimmed.size() || trimmed[i] != ';') return false;
+    out_type = std::move(type);
+    out_name = std::move(name);
+    return true;
+}
+
+// Parses a bare "in|out|varying [flat|smooth|noperspective|centroid] [prec] <type> <name>;"
+bool parse_varying_decl(const std::string& trimmed,
+                        std::string& out_dir,
+                        std::string& out_type,
+                        std::string& out_name) {
+    if (trimmed.compare(0, 6, "layout") == 0) return false;
+    size_t i = 0;
+    auto take_word = [&]() -> std::string {
+        i = skip_ws(trimmed, i);
+        size_t s = i;
+        while (i < trimmed.size() && is_ident_char(static_cast<unsigned char>(trimmed[i]))) ++i;
+        return trimmed.substr(s, i - s);
+    };
+    std::string dir = take_word();
+    if (dir != "in" && dir != "out" && dir != "varying") return false;
+    std::string tok = take_word();
+    while (tok == "flat" || tok == "smooth" || tok == "noperspective" || tok == "centroid" ||
+           tok == "highp" || tok == "mediump" || tok == "lowp") {
+        tok = take_word();
+    }
+    if (!is_value_uniform_type(tok)) return false;
+    std::string name = take_word();
+    if (name.empty()) return false;
+    i = skip_ws(trimmed, i);
+    if (i >= trimmed.size() || trimmed[i] != ';') return false;
+    out_dir = std::move(dir);
+    out_type = std::move(tok);
+    out_name = std::move(name);
+    return true;
 }
 
 void scan_uniforms(const std::string& src,
@@ -332,16 +414,146 @@ std::string build_vertex_compat_header(const std::string& src) {
 
 } // namespace
 
-std::string normalize_glsl_to_320es(const std::string& source, ShaderStage stage) {
+void configure_iris_preprocessor(GlslPreprocessor& pp, const IrisFiles& files) {
+    pp.define("IS_IRIS", "1");
+    pp.define("MC_VERSION", "12104");
+    pp.define("MC_GL_VERSION", "320");
+    pp.define("MC_GLSL_VERSION", "320");
+    pp.define("MC_OS_IOS", "1");
+    pp.define("MC_RENDER_QUALITY", "1.0");
+    pp.define("MC_SHADOW_QUALITY", "1.0");
+    pp.define("MC_HAND_DEPTH", "0.125");
+    pp.define("MC_LIGHTMAP_SIZE", "16");
+
+    pp.set_include_resolver([&files](const std::string& path, std::string& out_src) -> bool {
+        return files.read_file(path, out_src);
+    });
+}
+
+SamplerBinding classify_iris_sampler(const std::string& name, uint32_t binding) {
+    SamplerBinding sb;
+    sb.name = name;
+    sb.binding = binding;
+    sb.semantic = SamplerSemantic::Unknown;
+    sb.index = 0;
+
+    if (name == "gcolor" || name == "tex" || name == "texture" || name == "gtexture") {
+        sb.semantic = SamplerSemantic::Colortex;
+        sb.index = 0;
+    } else if (name == "gdepth") {
+        sb.semantic = SamplerSemantic::Colortex;
+        sb.index = 1;
+    } else if (name == "gnormal") {
+        sb.semantic = SamplerSemantic::Colortex;
+        sb.index = 2;
+    } else if (name == "composite") {
+        sb.semantic = SamplerSemantic::Colortex;
+        sb.index = 3;
+    } else if (name.compare(0, 4, "gaux") == 0 && name.size() == 5 &&
+               std::isdigit(static_cast<unsigned char>(name[4]))) {
+        sb.semantic = SamplerSemantic::Colortex;
+        sb.index = 3 + (name[4] - '0'); // gaux1..4 -> colortex4..7
+    } else if (name.compare(0, 8, "colortex") == 0 && name.size() > 8) {
+        int idx = std::atoi(name.substr(8).c_str());
+        if (idx >= 0 && idx < 16) {
+            sb.semantic = SamplerSemantic::Colortex;
+            sb.index = idx;
+        }
+    } else if (name.compare(0, 8, "depthtex") == 0 && name.size() > 8) {
+        int idx = std::atoi(name.substr(8).c_str());
+        if (idx >= 0 && idx < 3) {
+            sb.semantic = SamplerSemantic::Depthtex;
+            sb.index = idx;
+        }
+    } else if (name == "shadow" || name == "shadowtex0") {
+        sb.semantic = SamplerSemantic::Shadowtex;
+        sb.index = 0;
+    } else if (name == "shadowtex1") {
+        sb.semantic = SamplerSemantic::Shadowtex;
+        sb.index = 1;
+    } else if (name == "shadowcolor" || name == "shadowcolor0") {
+        sb.semantic = SamplerSemantic::Shadowcolor;
+        sb.index = 0;
+    } else if (name == "shadowcolor1") {
+        sb.semantic = SamplerSemantic::Shadowcolor;
+        sb.index = 1;
+    } else if (name == "noisetex") {
+        sb.semantic = SamplerSemantic::Noisetex;
+    } else if (name == "lightmap") {
+        sb.semantic = SamplerSemantic::Lightmap;
+    } else if (name == "normals") {
+        sb.semantic = SamplerSemantic::Normals;
+    } else if (name == "specular") {
+        sb.semantic = SamplerSemantic::Specular;
+    }
+    return sb;
+}
+
+std::string build_fullscreen_vertex_msl(const std::vector<VaryingInterface>& frag_inputs) {
+    std::ostringstream oss;
+    oss << "#include <metal_stdlib>\n"
+        << "using namespace metal;\n\n"
+        << "struct MLFsOut {\n"
+        << "    float4 position [[position]];\n";
+    for (const auto& v : frag_inputs) {
+        std::string msl_type = "float4";
+        if (v.type == "float") msl_type = "float";
+        else if (v.type == "vec2") msl_type = "float2";
+        else if (v.type == "vec3") msl_type = "float3";
+        else if (v.type == "vec4") msl_type = "float4";
+        else if (v.type == "int") msl_type = "int";
+        else if (v.type == "ivec2") msl_type = "int2";
+        else if (v.type == "ivec3") msl_type = "int3";
+        else if (v.type == "ivec4") msl_type = "int4";
+        oss << "    " << msl_type << " loc" << v.location << " [[user(locn" << v.location << ")]];\n";
+    }
+    oss << "};\n\n"
+        << "vertex MLFsOut metalrtx_fs_vert(uint vid [[vertex_id]]) {\n"
+        << "    const float2 uv = float2((vid << 1) & 2u, vid & 2u);\n"
+        << "    MLFsOut out;\n"
+        << "    out.position = float4(uv * 2.0 - 1.0, 0.0, 1.0);\n";
+    for (const auto& v : frag_inputs) {
+        std::string lower = v.name;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (v.type == "vec2") {
+            oss << "    out.loc" << v.location << " = uv;\n";
+        } else if (v.type == "vec4") {
+            if (lower.find("coord") != std::string::npos || lower.find("uv") != std::string::npos) {
+                oss << "    out.loc" << v.location << " = float4(uv, 0.0, 1.0);\n";
+            } else {
+                oss << "    out.loc" << v.location << " = float4(1.0);\n";
+            }
+        } else if (v.type == "vec3") {
+            oss << "    out.loc" << v.location << " = float3(uv, 0.0);\n";
+        } else if (v.type == "float") {
+            oss << "    out.loc" << v.location << " = 1.0;\n";
+        } else if (v.type == "int") {
+            oss << "    out.loc" << v.location << " = 0;\n";
+        } else {
+            oss << "    out.loc" << v.location << " = " << (v.type[0] == 'i' ? "int4(0)" : "float4(0.0)") << ";\n";
+        }
+    }
+    oss << "    return out;\n}\n";
+    return oss.str();
+}
+
+std::string normalize_glsl_to_320es(const std::string& source,
+                                    ShaderStage stage,
+                                    std::vector<SamplerBinding>* out_bindings,
+                                    std::vector<VaryingInterface>* out_varyings) {
+    if (out_bindings) out_bindings->clear();
+    if (out_varyings) out_varyings->clear();
+
     const bool uses_frag_color = (source.find("gl_FragColor") != std::string::npos);
-    const bool uses_ubo_ref    = (source.find("gbufferModelView") != std::string::npos ||
-                                  source.find("gbufferProjection") != std::string::npos ||
-                                  source.find("shadowModelView") != std::string::npos ||
-                                  source.find("sunPosition") != std::string::npos ||
-                                  source.find("cameraPosition") != std::string::npos ||
-                                  source.find("frameTimeCounter") != std::string::npos ||
-                                  source.find("rainCamera") != std::string::npos ||
-                                  source.find("rainCell") != std::string::npos);
+    bool uses_ubo_ref = false;
+    for (const auto& field : iris_ubo_field_names()) {
+        if (source.find(field) != std::string::npos) {
+            uses_ubo_ref = true;
+            break;
+        }
+    }
     const int max_frag_data = (stage == ShaderStage::Fragment) ? find_max_frag_data_index(source) : -1;
 
     auto emit_preamble = [&](std::ostringstream& out) {
@@ -368,6 +580,9 @@ std::string normalize_glsl_to_320es(const std::string& source, ShaderStage stage
     std::string line;
     std::ostringstream out;
     bool emitted_version = false;
+    uint32_t next_sampler_binding = 0;
+    uint32_t next_varying_loc = 0;
+    const auto& ubo_fields = iris_ubo_field_names();
 
     while (std::getline(iss, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -383,6 +598,10 @@ std::string normalize_glsl_to_320es(const std::string& source, ShaderStage stage
             continue;
         }
 
+        if (is_unsupported_desktop_extension(trimmed)) {
+            continue;
+        }
+
         if (!emitted_version && !trimmed.empty() && trimmed[0] != '#') {
             emit_preamble(out);
             emitted_version = true;
@@ -390,6 +609,46 @@ std::string normalize_glsl_to_320es(const std::string& source, ShaderStage stage
 
         if (stage == ShaderStage::Vertex && is_duplicate_iris_attr_decl(trimmed)) {
             continue;
+        }
+
+        // Deduplicate loose uniforms already provided by MLIrisUniforms UBO, and
+        // inject explicit layout(binding = N) on bare sampler declarations for Vulkan/SPIR-V.
+        {
+            std::string utype, uname;
+            if (parse_uniform_decl(trimmed, utype, uname)) {
+                if (uses_ubo_ref && ubo_fields.find(uname) != ubo_fields.end()) {
+                    continue; // already inside MLIrisUniforms
+                }
+                if (is_sampler_type(utype)) {
+                    uint32_t bind = next_sampler_binding++;
+                    if (out_bindings) {
+                        out_bindings->push_back(classify_iris_sampler(uname, bind));
+                    }
+                    out << "layout(binding = " << bind << ") uniform highp " << utype << " " << uname << ";\n";
+                    continue;
+                }
+            }
+        }
+
+        // Assign explicit layout(location = N) on bare varying / in / out declarations.
+        {
+            std::string vdir, vtype, vname;
+            if (parse_varying_decl(trimmed, vdir, vtype, vname)) {
+                std::string mapped_dir = vdir;
+                if (vdir == "varying") {
+                    mapped_dir = (stage == ShaderStage::Vertex) ? "out" : "in";
+                }
+                bool track_var = (stage == ShaderStage::Fragment && mapped_dir == "in") ||
+                                 (stage == ShaderStage::Vertex && mapped_dir == "out");
+                if (track_var) {
+                    uint32_t loc = next_varying_loc++;
+                    if (out_varyings) {
+                        out_varyings->push_back(VaryingInterface{ vtype, vname, loc });
+                    }
+                    out << "layout(location = " << loc << ") " << mapped_dir << " " << vtype << " " << vname << ";\n";
+                    continue;
+                }
+            }
         }
 
         if (stage == ShaderStage::Vertex) {
@@ -412,8 +671,13 @@ std::string normalize_glsl_to_320es(const std::string& source, ShaderStage stage
             line = replace_indexed_ident(line, "gl_FragData", "ml_frag_data_", false);
         }
 
-        line = replace_call_name(line, "texture2D", "texture");
+        line = replace_call_name(line, "texture2DGradARB", "textureGrad");
+        line = replace_call_name(line, "texture2DLodEXT", "textureLod");
         line = replace_call_name(line, "texture2DLod", "textureLod");
+        line = replace_call_name(line, "texture2DProj", "textureProj");
+        line = replace_call_name(line, "textureCubeLod", "textureLod");
+        line = replace_call_name(line, "shadow2DLod", "textureLod");
+        line = replace_call_name(line, "texture2D", "texture");
         line = replace_call_name(line, "textureCube", "texture");
         line = replace_call_name(line, "shadow2D", "texture");
 
@@ -438,8 +702,13 @@ bool translate_iris_shader(const std::string& raw_source,
         return false;
     }
 
-    out_shader.glsl_es_source = normalize_glsl_to_320es(preprocessed, stage);
+    out_shader.glsl_es_source = normalize_glsl_to_320es(
+        preprocessed, stage, &out_shader.sampler_bindings, &out_shader.varyings);
     scan_uniforms(out_shader.glsl_es_source, out_shader.uniforms, out_shader.samplers);
+
+    if (stage == ShaderStage::Fragment) {
+        out_shader.fullscreen_vert_msl = build_fullscreen_vertex_msl(out_shader.varyings);
+    }
 
 #ifdef METALRTX_HAS_UPSTREAM_SHADERS
     static bool glslang_ready = []() {

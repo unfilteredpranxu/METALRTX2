@@ -348,7 +348,23 @@ bool GlslPreprocessor::process_internal(const std::string& source,
     }
 
     std::string clean = strip_comments(source);
-    std::istringstream iss(clean);
+    // Join backslash line continuations (common in BSL / Complementary multi-line #define macros)
+    std::string joined;
+    joined.reserve(clean.size());
+    for (size_t i = 0; i < clean.size(); ++i) {
+        if (clean[i] == '\\') {
+            if (i + 1 < clean.size() && clean[i + 1] == '\n') {
+                ++i;
+                continue;
+            }
+            if (i + 2 < clean.size() && clean[i + 1] == '\r' && clean[i + 2] == '\n') {
+                i += 2;
+                continue;
+            }
+        }
+        joined.push_back(clean[i]);
+    }
+    std::istringstream iss(joined);
     std::string line;
     std::vector<CondFrame> stack;
 
@@ -452,8 +468,41 @@ bool GlslPreprocessor::process_internal(const std::string& source,
                 error_out = filename + ": #include requested without resolver: " + inc_path;
                 return false;
             }
+            // Resolve relative paths against current filename directory when needed.
+            auto normalize_rel = [](const std::string& p) -> std::string {
+                std::vector<std::string> parts;
+                size_t pos = 0;
+                while (pos < p.size()) {
+                    size_t slash = p.find('/', pos);
+                    std::string seg = (slash == std::string::npos) ? p.substr(pos) : p.substr(pos, slash - pos);
+                    pos = (slash == std::string::npos) ? p.size() : slash + 1;
+                    if (seg.empty() || seg == ".") continue;
+                    if (seg == "..") {
+                        if (!parts.empty()) parts.pop_back();
+                    } else {
+                        parts.push_back(std::move(seg));
+                    }
+                }
+                std::string out;
+                for (size_t k = 0; k < parts.size(); ++k) {
+                    if (k > 0) out.push_back('/');
+                    out.append(parts[k]);
+                }
+                return out;
+            };
             std::string inc_src;
-            if (!include_resolver_(inc_path, inc_src)) {
+            bool resolved_ok = include_resolver_(inc_path, inc_src);
+            if (!resolved_ok && !inc_path.empty() && inc_path.front() == '/') {
+                resolved_ok = include_resolver_(normalize_rel(inc_path.substr(1)), inc_src);
+            }
+            if (!resolved_ok) {
+                size_t dir_end = filename.rfind('/');
+                if (dir_end != std::string::npos) {
+                    std::string rel = normalize_rel(filename.substr(0, dir_end + 1) + inc_path);
+                    resolved_ok = include_resolver_(rel, inc_src);
+                }
+            }
+            if (!resolved_ok) {
                 error_out = filename + ": failed to resolve #include: " + inc_path;
                 return false;
             }

@@ -15,6 +15,7 @@
 #include "metalrtx/pbr_atlas.hpp"
 #include "metalrtx/rain_fix.hpp"
 #include "metalrtx/shader_options.hpp"
+#include "metalrtx/shadow_and_world.hpp"
 #include "metalrtx/zip_reader.hpp"
 #include <cassert>
 #include <cmath>
@@ -659,6 +660,103 @@ void test_milestone5_pbr_mob_and_exec() {
     assert(metalrtx_gl::iris_gl_format_to_colortex(0x8C3Au, &fmt_ok) == metalrtx_iris::ColortexFormat::R11G11B10F && fmt_ok);
 }
 
+void test_milestone8_real_iris_compat() {
+    // 1. world0/ lookup + strict phase/number ordering (final MUST come after composite2!)
+    metalrtx_iris::IrisFiles files;
+    files.files["lib/common.glsl"] = "#define GAIN 1.5\n#define SCALE_IT(x) \\\n  ((x) * GAIN)\n";
+    files.files["world0/deferred.fsh"] = "#version 120\nvoid main(){gl_FragColor=vec4(1);}\n";
+    files.files["world0/composite.fsh"] = "#version 120\nvoid main(){gl_FragColor=vec4(1);}\n";
+    files.files["world0/composite1.fsh"] = "#version 120\nvoid main(){gl_FragColor=vec4(1);}\n";
+    files.files["world0/composite2.fsh"] = "#version 120\nvoid main(){gl_FragColor=vec4(1);}\n";
+    files.files["world0/final.fsh"] =
+        "#version 120\n"
+        "#extension GL_ARB_shader_texture_lod : enable\n"
+        "#include \"/lib/common.glsl\"\n"
+        "uniform float viewWidth;\n"
+        "uniform sampler2D colortex0;\n"
+        "uniform sampler2D gaux1;\n"
+        "uniform sampler2D noisetex;\n"
+        "varying vec2 texcoord;\n"
+        "void main() {\n"
+        "    vec4 c = texture2D(colortex0, texcoord);\n"
+        "    gl_FragColor = SCALE_IT(c) + vec4(viewWidth * 0.0);\n"
+        "}\n";
+    auto plan = metalrtx_iris::plan_pipeline(files);
+    assert(plan.stages.size() == 5);
+    assert(plan.stages[0].name == "deferred");
+    assert(plan.stages[1].name == "composite");
+    assert(plan.stages[2].name == "composite1");
+    assert(plan.stages[3].name == "composite2");
+    assert(plan.stages[4].name == "final");
+
+    // 2. Full preprocessor + Vulkan-GLSL normalizer + sampler bindings + matching vert MSL
+    metalrtx_iris::GlslPreprocessor pp;
+    metalrtx_iris::configure_iris_preprocessor(pp, files);
+    metalrtx_iris::TranslatedShader ts;
+    std::string err;
+    assert(metalrtx_iris::translate_iris_shader(
+        plan.stages[4].fragment_source, metalrtx_iris::ShaderStage::Fragment, "world0/final.fsh", pp, ts, err));
+    assert(ts.glsl_es_source.find("GL_ARB_shader_texture_lod") == std::string::npos);
+    assert(ts.glsl_es_source.find("((c) * 1.5)") != std::string::npos);
+    assert(ts.glsl_es_source.find("uniform float viewWidth;") == std::string::npos); // deduplicated against UBO
+    assert(ts.glsl_es_source.find("layout(binding = 0) uniform highp sampler2D colortex0;") != std::string::npos);
+    assert(ts.glsl_es_source.find("layout(location = 0) in vec2 texcoord;") != std::string::npos);
+    assert(ts.sampler_bindings.size() == 3);
+    assert(ts.sampler_bindings[0].semantic == metalrtx_iris::SamplerSemantic::Colortex && ts.sampler_bindings[0].index == 0);
+    assert(ts.sampler_bindings[1].semantic == metalrtx_iris::SamplerSemantic::Colortex && ts.sampler_bindings[1].index == 4); // gaux1 -> colortex4
+    assert(ts.sampler_bindings[2].semantic == metalrtx_iris::SamplerSemantic::Noisetex);
+    assert(ts.fullscreen_vert_msl.find("[[user(locn0)]]") != std::string::npos);
+    assert(ts.fullscreen_vert_msl.find("out.loc0 = uv;") != std::string::npos);
+}
+
+void test_milestone9_shadow_noise_and_ping_pong() {
+    // 1. Texel-snapped orthographic shadow matrices (invertible, non-zero ortho scale)
+    metalrtx_iris::ShadowCameraParams sp{};
+    sp.sun_dir[0] = 0.4f; sp.sun_dir[1] = 0.8f; sp.sun_dir[2] = 0.3f;
+    sp.camera_pos[0] = 10.25f; sp.camera_pos[1] = 64.0f; sp.camera_pos[2] = -33.75f;
+    sp.shadow_distance = 128.0f;
+    sp.shadow_map_resolution = 2048.0f;
+    auto sm = metalrtx_iris::compute_shadow_matrices(sp);
+    assert(sm.shadow_projection[0] > 0.0f && sm.shadow_projection[5] > 0.0f);
+    assert(std::fabs(sm.shadow_model_view[12]) <= 0.25f);
+    assert(std::fabs(sm.shadow_model_view[13]) <= 0.25f);
+
+    // 2. Deterministic tileable RGBA8 noise texture
+    auto n1 = metalrtx_iris::generate_tileable_noise_rgba8(32, 12345u);
+    auto n2 = metalrtx_iris::generate_tileable_noise_rgba8(32, 12345u);
+    assert(n1.size() == 32u * 32u * 4u && n1 == n2);
+
+    // 3. Derived sky & fog colors across day / rain / Nether / End / underwater
+    float sky_day[3]{}, sky_rain[3]{}, fog_uw[3]{}, fog_nether[3]{}, fog_end[3]{};
+    metalrtx_iris::estimate_sky_color(0.9f, 0.0f, sky_day);
+    metalrtx_iris::estimate_sky_color(0.9f, 1.0f, sky_rain);
+    assert(sky_day[2] > sky_day[0]);
+    assert(sky_rain[2] < sky_day[2]); // rain desaturates
+    metalrtx_iris::estimate_fog_color(sky_day, 0, true, fog_uw);
+    metalrtx_iris::estimate_fog_color(sky_day, 1, false, fog_nether);
+    metalrtx_iris::estimate_fog_color(sky_day, 2, false, fog_end);
+    assert(fog_uw[2] > fog_uw[0]);
+    assert(fog_nether[0] > fog_nether[2]);
+    assert(fog_end[2] > fog_end[1]);
+
+    // 4. Multi-pass MRT ping-pong resolution
+    metalrtx_iris::IrisFiles files;
+    files.files["world0/deferred.fsh"] = "#version 120\n/* DRAWBUFFERS:02 */\nvoid main(){gl_FragData[0]=vec4(1);gl_FragData[1]=vec4(1);}\n";
+    files.files["world0/composite.fsh"] = "#version 120\n/* RENDERTARGETS:0 */\nvoid main(){gl_FragData[0]=vec4(1);}\n";
+    files.files["world0/final.fsh"] = "#version 120\nvoid main(){gl_FragColor=vec4(1);}\n";
+    auto plan = metalrtx_iris::plan_pipeline(files);
+    auto resolved = metalrtx_iris::resolve_pass_ping_pong(plan);
+    assert(resolved.size() == 3);
+    assert(resolved[0].write_targets.size() == 2 && resolved[0].read_alt_mask[0] == 0);
+    assert(resolved[1].read_alt_mask[0] == 1 && resolved[1].read_alt_mask[2] == 1); // flipped after deferred!
+    assert(resolved[2].read_alt_mask[0] == 0 && resolved[2].flip_after == false);     // flipped again after composite!
+
+    // 5. Block-state rule matcher
+    assert(metalrtx_iris::matches_block_state_rule("waterlogged", "true", "true"));
+    assert(!metalrtx_iris::matches_block_state_rule("waterlogged", "true", "false"));
+    assert(metalrtx_iris::matches_block_state_rule("layers", "*", "4"));
+}
+
 } // namespace
 
 int main() {
@@ -674,6 +772,8 @@ int main() {
     test_bedrock_frame_and_zero_regex();
     test_milestone4_translator_capture_options();
     test_milestone5_pbr_mob_and_exec();
-    std::printf("All MetalRTX Milestone 5 tests PASSED.\n");
+    test_milestone8_real_iris_compat();
+    test_milestone9_shadow_noise_and_ping_pong();
+    std::printf("All MetalRTX Milestone 9 tests PASSED.\n");
     return 0;
 }

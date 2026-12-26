@@ -5,7 +5,9 @@
 #include "metalrtx/iris_translate.hpp"
 #include "metalrtx/metal_translator.hpp"
 #include "metalrtx/modules.hpp"
+#include "metalrtx/shadow_and_world.hpp"
 #import <os/log.h>
+#include <algorithm>
 #include <cstring>
 
 namespace metalrtx::renderer {
@@ -522,13 +524,66 @@ void MetalRenderer::set_device(id<MTLDevice> device) {
 }
 
 void MetalRenderer::configure_plan(const metalrtx_iris::IrisPipelinePlan& plan) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     gles_.configure(plan);
+    has_pack_files_ = false;
+    pack_files_ = metalrtx_iris::IrisFiles{};
     shadow_res_ = plan.directives.shadow_map_resolution;
     width_ = 0;
     height_ = 0;
-    translated_msl_cache_.clear();
+    translated_pass_cache_.clear();
     if (pipeline_cache_) {
         [pipeline_cache_ removeAllObjects];
+    }
+}
+
+void MetalRenderer::configure_plan(const metalrtx_iris::IrisPipelinePlan& plan,
+                                   const metalrtx_iris::IrisFiles& files) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    gles_.configure(plan);
+    pack_files_ = files;
+    has_pack_files_ = true;
+    shadow_res_ = plan.directives.shadow_map_resolution;
+    width_ = 0;
+    height_ = 0;
+    translated_pass_cache_.clear();
+    if (pipeline_cache_) {
+        [pipeline_cache_ removeAllObjects];
+    }
+}
+
+void MetalRenderer::set_scene_depth(id<MTLTexture> depth_tex) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    last_scene_depth_ = depth_tex;
+}
+
+void MetalRenderer::ensure_noise_and_sampler() {
+    if (!device_) return;
+    if (!linear_repeat_sampler_) {
+        MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
+        sd.minFilter = MTLSamplerMinMagFilterLinear;
+        sd.magFilter = MTLSamplerMinMagFilterLinear;
+        sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+        sd.sAddressMode = MTLSamplerAddressModeRepeat;
+        sd.tAddressMode = MTLSamplerAddressModeRepeat;
+        sd.rAddressMode = MTLSamplerAddressModeRepeat;
+        linear_repeat_sampler_ = [device_ newSamplerStateWithDescriptor:sd];
+    }
+    if (!noisetex_) {
+        constexpr NSUInteger kSize = 256;
+        auto pixels = metalrtx_iris::generate_tileable_noise_rgba8(kSize, 0x9E3779B9u);
+        MTLTextureDescriptor* nd = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:kSize height:kSize mipmapped:NO];
+        nd.usage = MTLTextureUsageShaderRead;
+        nd.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tex = [device_ newTextureWithDescriptor:nd];
+        if (tex) {
+            [tex replaceRegion:MTLRegionMake2D(0, 0, kSize, kSize)
+                   mipmapLevel:0
+                     withBytes:pixels.data()
+                   bytesPerRow:kSize * 4];
+            noisetex_ = tex;
+        }
     }
 }
 
@@ -628,6 +683,78 @@ id<MTLRenderPipelineState> MetalRenderer::pipeline_for(const std::string& cache_
     return pso;
 }
 
+id<MTLRenderPipelineState> MetalRenderer::pipeline_for_pair(const std::string& cache_key,
+                                                            NSString* vert_msl,
+                                                            NSString* vert_entry,
+                                                            NSString* frag_msl,
+                                                            NSString* frag_entry,
+                                                            const std::vector<MTLPixelFormat>& color_formats,
+                                                            MTLPixelFormat depth_format) {
+    if (!device_ || !vert_msl || !frag_msl || color_formats.empty()) return nil;
+    NSString* key = [NSString stringWithUTF8String:cache_key.c_str()];
+    id<MTLRenderPipelineState> cached = pipeline_cache_[key];
+    if (cached) return cached;
+
+    NSError* err = nil;
+    id<MTLLibrary> vlib = [device_ newLibraryWithSource:vert_msl options:nil error:&err];
+    if (!vlib) {
+        std::string es = (err && err.localizedDescription && err.localizedDescription.UTF8String)
+            ? err.localizedDescription.UTF8String : "vert compile error";
+        autolog::log_line("MSL_VERR", cache_key + ": " + es);
+        return nil;
+    }
+    err = nil;
+    id<MTLLibrary> flib = [device_ newLibraryWithSource:frag_msl options:nil error:&err];
+    if (!flib) {
+        std::string es = (err && err.localizedDescription && err.localizedDescription.UTF8String)
+            ? err.localizedDescription.UTF8String : "frag compile error";
+        autolog::log_line("MSL_FERR", cache_key + ": " + es);
+        return nil;
+    }
+
+    id<MTLFunction> vfn = [vlib newFunctionWithName:vert_entry];
+    id<MTLFunction> ffn = [flib newFunctionWithName:frag_entry];
+    if (!vfn || !ffn) {
+        autolog::log_line("MSL_ENTRY", cache_key + ": missing entry function");
+        return nil;
+    }
+
+    MTLRenderPipelineDescriptor* pso_desc = [[MTLRenderPipelineDescriptor alloc] init];
+    pso_desc.vertexFunction = vfn;
+    pso_desc.fragmentFunction = ffn;
+    NSUInteger numAtt = std::min<NSUInteger>(color_formats.size(), 8);
+    for (NSUInteger i = 0; i < numAtt; ++i) {
+        pso_desc.colorAttachments[i].pixelFormat = color_formats[i];
+    }
+    pso_desc.depthAttachmentPixelFormat = depth_format;
+    auto& ps = post_state();
+    if (@available(iOS 14.0, *)) {
+        if (ps.binaryArchive) {
+            pso_desc.binaryArchives = @[ ps.binaryArchive ];
+        }
+    }
+
+    err = nil;
+    id<MTLRenderPipelineState> pso = [device_ newRenderPipelineStateWithDescriptor:pso_desc error:&err];
+    if (!pso) {
+        std::string es = (err && err.localizedDescription && err.localizedDescription.UTF8String)
+            ? err.localizedDescription.UTF8String : "pso link error";
+        autolog::log_line("PSO_ERR", cache_key + ": " + es);
+        return nil;
+    }
+    if (@available(iOS 14.0, *)) {
+        if (ps.binaryArchive && ps.archiveURL) {
+            NSError* perr = nil;
+            if ([ps.binaryArchive addRenderPipelineFunctionsWithDescriptor:pso_desc error:&perr]) {
+                NSError* serr = nil;
+                [ps.binaryArchive serializeToURL:ps.archiveURL error:&serr];
+            }
+        }
+    }
+    pipeline_cache_[key] = pso;
+    return pso;
+}
+
 id<MTLTexture> MetalRenderer::colortex(int index, bool read_alt) const {
     if (index < 0 || index >= 16) return nil;
     bool use_b = gles_.is_color_target_flipped(index) ^ read_alt;
@@ -652,15 +779,35 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
     run_postprocess(device_, command_buffer, drawable_texture);
 
     // 2. If an Iris pack is loaded, also update std140 uniforms and run its composite/final passes.
+    std::lock_guard<std::mutex> lock(state_mutex_);
     auto schedule = gles_.build_frame_schedule();
     if (schedule.empty()) return;
 
     ensure_targets(drawable_texture.width, drawable_texture.height);
+    ensure_noise_and_sampler();
     gles_.uniforms().update_frame(inputs);
     id<MTLBuffer> ubuf = uniform_ring_[frame_slot_];
     frame_slot_ = (frame_slot_ + 1) % 3;
     if (ubuf) {
         std::memcpy(ubuf.contents, &gles_.uniforms().gpu_uniforms(), sizeof(metalrtx_iris::IrisFrameUniforms));
+    }
+
+    // Seed colortex0 from the rendered Bedrock drawable before Iris deferred/composite/final passes.
+    if (colortex_a_[0] && drawable_texture.pixelFormat == colortex_a_[0].pixelFormat &&
+        drawable_texture.width == colortex_a_[0].width &&
+        drawable_texture.height == colortex_a_[0].height) {
+        id<MTLBlitCommandEncoder> seedBlit = [command_buffer blitCommandEncoder];
+        if (seedBlit) {
+            id<MTLTexture> dst0 = colortex(0, false);
+            [seedBlit copyFromTexture:drawable_texture
+                          sourceSlice:0 sourceLevel:0
+                         sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(drawable_texture.width, drawable_texture.height, 1)
+                            toTexture:dst0
+                     destinationSlice:0 destinationLevel:0
+                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [seedBlit endEncoding];
+        }
     }
 
     for (const auto& pass : schedule) {
@@ -672,89 +819,113 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
         const auto* spec = gles_.plan().find_stage(pass.stage_name);
         if (!spec || spec->fragment_source.empty()) continue;
 
-        // Cache translated MSL in memory + atomic disk cache so glslang/SPIRV-Cross
-        // never re-run per frame or on repeat launches.
-        std::string msl_source;
-        auto cached_it = translated_msl_cache_.find(spec->name);
-        if (cached_it != translated_msl_cache_.end()) {
-            msl_source = cached_it->second;
+        CachedIrisPassProgram prog;
+        auto cached_it = translated_pass_cache_.find(spec->name);
+        if (cached_it != translated_pass_cache_.end()) {
+            prog = cached_it->second;
         } else {
-            metalrtx_iris::CacheKeyBuilder disk_ck;
-            disk_ck.update_string(spec->name);
-            disk_ck.update_string(spec->fragment_source);
-            std::string disk_key = disk_ck.hex();
-            NSArray<NSString*>* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-            std::string prog_dir;
-            if (caches.count > 0) {
-                NSString* dir = [[caches.firstObject stringByAppendingPathComponent:@"MetalRTX"]
-                                 stringByAppendingPathComponent:@"programs"];
-                [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-                if (dir.UTF8String) prog_dir = dir.UTF8String;
-            }
-
-            metalrtx_iris::CachedMetalProgram restored;
-            if (!prog_dir.empty() && metalrtx_iris::metal_restore_program(prog_dir, disk_key, restored) &&
-                !restored.stages.empty()) {
-                msl_source = restored.stages[0].msl_source;
-            } else {
-                try {
-                    metalrtx_iris::GlslPreprocessor pp;
-                    metalrtx_iris::TranslatedShader frag;
-                    std::string err;
-                    if (metalrtx_iris::translate_iris_shader(
-                            spec->fragment_source,
-                            metalrtx_iris::ShaderStage::Fragment,
-                            spec->name + ".fsh",
-                            pp, frag, err) && frag.used_spirv_cross) {
-                        msl_source = metalrtx_iris::metal_share_samplers(frag.metal_msl_source, 16);
-                        autolog::log_line("IRIS_OK", spec->name + ".fsh -> " + std::to_string(msl_source.size()) + "B MSL");
-                        if (!prog_dir.empty() && !msl_source.empty()) {
-                            metalrtx_iris::CachedMetalProgram save_prog;
-                            save_prog.key = disk_key;
-                            save_prog.stages.push_back({ "main0", msl_source, {} });
-                            std::string serr;
-                            metalrtx_iris::metal_save_program(prog_dir, save_prog, serr);
-                        }
-                    } else {
-                        autolog::log_line("IRIS_ERR", spec->name + ".fsh: " + (err.empty() ? "no SPIRV-Cross output" : err));
-                    }
-                } catch (...) {
-                    msl_source.clear();
+            try {
+                metalrtx_iris::GlslPreprocessor pp;
+                if (has_pack_files_) {
+                    metalrtx_iris::configure_iris_preprocessor(pp, pack_files_);
                 }
+                metalrtx_iris::TranslatedShader frag;
+                std::string err;
+                if (metalrtx_iris::translate_iris_shader(
+                        spec->fragment_source,
+                        metalrtx_iris::ShaderStage::Fragment,
+                        spec->name + ".fsh",
+                        pp, frag, err) && frag.used_spirv_cross &&
+                    !frag.metal_msl_source.empty() && !frag.fullscreen_vert_msl.empty()) {
+                    prog.vertex_msl = std::move(frag.fullscreen_vert_msl);
+                    prog.fragment_msl = metalrtx_iris::metal_share_samplers(frag.metal_msl_source, 16);
+                    prog.sampler_bindings = std::move(frag.sampler_bindings);
+                    prog.valid = true;
+                    autolog::log_line("IRIS_OK", spec->name + ".fsh -> " +
+                                      std::to_string(prog.fragment_msl.size()) + "B MSL, " +
+                                      std::to_string(prog.sampler_bindings.size()) + " samplers");
+                } else {
+                    autolog::log_line("IRIS_ERR", spec->name + ".fsh: " +
+                                      (err.empty() ? "no SPIRV-Cross output" : err));
+                }
+            } catch (const std::exception& ex) {
+                autolog::log_line("IRIS_EXC", spec->name + ": " + ex.what());
+            } catch (...) {
+                autolog::log_line("IRIS_EXC", spec->name + ": unknown exception");
             }
-            translated_msl_cache_[spec->name] = msl_source;
+            translated_pass_cache_[spec->name] = prog;
         }
-        if (msl_source.empty()) continue;
+        if (!prog.valid) continue;
+
+        std::vector<id<MTLTexture>> targets;
+        std::vector<MTLPixelFormat> formats;
+        if (pass.phase == metalrtx_iris::StagePhase::Final || pass.color_outputs.empty()) {
+            targets.push_back(drawable_texture);
+            formats.push_back(drawable_texture.pixelFormat);
+        } else {
+            size_t count = std::min<size_t>(pass.color_outputs.size(), 8);
+            for (size_t i = 0; i < count; ++i) {
+                id<MTLTexture> t = colortex(pass.color_outputs[i], true);
+                if (!t) break;
+                targets.push_back(t);
+                formats.push_back(t.pixelFormat);
+            }
+        }
+        if (targets.empty()) continue;
 
         metalrtx_iris::CacheKeyBuilder ck;
         ck.update_string(spec->name);
-        ck.update_string(msl_source);
-        id<MTLTexture> target = (pass.phase == metalrtx_iris::StagePhase::Final || pass.color_outputs.empty())
-            ? drawable_texture
-            : colortex(pass.color_outputs[0], true);
-        if (!target) continue;
+        ck.update_string(prog.fragment_msl);
+        for (MTLPixelFormat pf : formats) ck.update_u32(static_cast<uint32_t>(pf));
 
-        id<MTLRenderPipelineState> pso = pipeline_for(
+        id<MTLRenderPipelineState> pso = pipeline_for_pair(
             ck.hex(),
-            [NSString stringWithUTF8String:msl_source.c_str()],
+            [NSString stringWithUTF8String:prog.vertex_msl.c_str()],
+            @"metalrtx_fs_vert",
+            [NSString stringWithUTF8String:prog.fragment_msl.c_str()],
             @"main0",
-            @"main0",
-            target.pixelFormat,
+            formats,
             MTLPixelFormatInvalid);
         if (!pso) continue;
 
         MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = target;
-        rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
-        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        for (size_t i = 0; i < targets.size(); ++i) {
+            rpd.colorAttachments[i].texture = targets[i];
+            rpd.colorAttachments[i].loadAction = (pass.phase == metalrtx_iris::StagePhase::Final)
+                ? MTLLoadActionLoad : MTLLoadActionDontCare;
+            rpd.colorAttachments[i].storeAction = MTLStoreActionStore;
+        }
 
         id<MTLRenderCommandEncoder> enc = [command_buffer renderCommandEncoderWithDescriptor:rpd];
         if (!enc) continue;
         [enc setRenderPipelineState:pso];
         if (ubuf) [enc setFragmentBuffer:ubuf offset:0 atIndex:0];
-        for (int t = 0; t < 8; ++t) {
-            id<MTLTexture> src_tex = colortex(t, false);
-            if (src_tex) [enc setFragmentTexture:src_tex atIndex:static_cast<NSUInteger>(t)];
+        if (linear_repeat_sampler_) {
+            for (NSUInteger s = 0; s < 16; ++s) {
+                [enc setFragmentSamplerState:linear_repeat_sampler_ atIndex:s];
+            }
+        }
+        for (const auto& sb : prog.sampler_bindings) {
+            if (sb.binding >= 31) continue;
+            id<MTLTexture> tex = nil;
+            switch (sb.semantic) {
+                case metalrtx_iris::SamplerSemantic::Colortex:
+                    tex = colortex(sb.index, false);
+                    break;
+                case metalrtx_iris::SamplerSemantic::Depthtex:
+                    tex = (sb.index == 0 && last_scene_depth_) ? last_scene_depth_ : depthtex(sb.index);
+                    break;
+                case metalrtx_iris::SamplerSemantic::Shadowtex:
+                    tex = shadowtex(sb.index);
+                    break;
+                case metalrtx_iris::SamplerSemantic::Noisetex:
+                    tex = noisetex_;
+                    break;
+                default:
+                    tex = colortex(0, false);
+                    break;
+            }
+            if (tex) [enc setFragmentTexture:tex atIndex:sb.binding];
         }
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
@@ -762,6 +933,16 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
         if (pass.phase != metalrtx_iris::StagePhase::Final) {
             for (int idx : pass.color_outputs) {
                 gles_.flip_color_target(idx);
+                if (idx >= 0 && idx < 16 && gles_.color_target(idx).mipmap) {
+                    id<MTLTexture> written = colortex(idx, false);
+                    if (written && written.mipmapLevelCount > 1) {
+                        id<MTLBlitCommandEncoder> mipBlit = [command_buffer blitCommandEncoder];
+                        if (mipBlit) {
+                            [mipBlit generateMipmapsForTexture:written];
+                            [mipBlit endEncoding];
+                        }
+                    }
+                }
             }
         }
     }

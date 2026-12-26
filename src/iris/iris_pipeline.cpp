@@ -37,6 +37,7 @@ bool IrisFiles::read_file(const std::string& rel_path, std::string& out) const {
         out = it->second;
         return true;
     }
+    // Also check case-insensitive match or trailing whitespace inside weird ZIPs.
     return false;
 }
 
@@ -183,17 +184,55 @@ IrisPipelinePlan plan_pipeline(const IrisFiles& files) {
 
     std::vector<std::string> candidate_names = canonical_iris_stage_names();
     // Discover numbered passes like composite1..15, deferred1..15, prepare1..15, shadowcomp1..15
-    for (const char* prefix : { "prepare", "deferred", "composite", "shadowcomp", "begin" }) {
+    // and insert them immediately after their base pass (before 'final')!
+    for (const char* prefix : { "begin", "prepare", "shadowcomp", "deferred", "composite" }) {
         for (int i = 1; i <= 15; ++i) {
             std::string numbered = std::string(prefix) + std::to_string(i);
             std::string probe;
             if (files.read_file(numbered + ".fsh", probe) ||
                 files.read_file(numbered + ".csh", probe) ||
                 files.read_file(numbered + ".vsh", probe)) {
-                candidate_names.push_back(numbered);
+                auto final_it = std::find(candidate_names.begin(), candidate_names.end(), "final");
+                if (final_it != candidate_names.end()) {
+                    candidate_names.insert(final_it, numbered);
+                } else {
+                    candidate_names.push_back(numbered);
+                }
             }
         }
     }
+
+    // Reorder so every phase runs strictly in Iris order:
+    // Setup -> Begin -> Prepare -> Shadow -> ShadowCompute -> GBuffers -> Deferred(base,1..15) -> Composite(base,1..15) -> Final
+    auto phase_rank = [](const std::string& name) -> int {
+        StagePhase p = classify_stage_phase(name);
+        switch (p) {
+            case StagePhase::Setup:         return 0;
+            case StagePhase::Begin:         return 1;
+            case StagePhase::Prepare:       return 2;
+            case StagePhase::Shadow:        return 3;
+            case StagePhase::ShadowCompute: return 4;
+            case StagePhase::GBuffers:      return 5;
+            case StagePhase::Deferred:      return 6;
+            case StagePhase::Composite:     return 7;
+            case StagePhase::Final:         return 8;
+        }
+        return 5;
+    };
+    auto suffix_num = [](const std::string& name) -> int {
+        size_t i = name.size();
+        while (i > 0 && std::isdigit(static_cast<unsigned char>(name[i - 1]))) --i;
+        if (i == name.size()) return 0;
+        return std::atoi(name.substr(i).c_str());
+    };
+    std::stable_sort(candidate_names.begin(), candidate_names.end(), [&](const std::string& a, const std::string& b) {
+        int ra = phase_rank(a), rb = phase_rank(b);
+        if (ra != rb) return ra < rb;
+        if (ra == 1 || ra == 2 || ra == 4 || ra == 6 || ra == 7) {
+            return suffix_num(a) < suffix_num(b);
+        }
+        return false;
+    });
 
     for (const auto& name : candidate_names) {
         StageSpec spec;

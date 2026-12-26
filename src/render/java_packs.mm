@@ -180,7 +180,7 @@ void java_packs_install() {
                     runtime().configure(plan);
                     gPackStatus = nameStr + ": running (" + std::to_string(plan.stages.size()) + " stages)";
                 }
-                renderer::MetalRenderer::shared().configure_plan(plan);
+                renderer::MetalRenderer::shared().configure_plan(plan, files);
 #ifdef METALRTX_ENABLE_LOGGING
                 os_log_info(metalrtx::log(), "Loaded Iris pack: %{public}s (%zu stages)",
                             pathStr.c_str(), plan.stages.size());
