@@ -32,6 +32,7 @@ struct SamplerBinding {
     uint32_t binding = 0; // Metal texture index / GLSL layout(binding = N)
     SamplerSemantic semantic = SamplerSemantic::Unknown;
     int32_t index = 0;
+    bool is_shadow_sampler = false; // sampler2DShadow -> hardware compare sampler
 };
 
 struct VaryingInterface {

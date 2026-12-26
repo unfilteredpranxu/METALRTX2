@@ -108,6 +108,7 @@ void IrisUniforms::set_properties(const ShaderOptionStore& props) {
     if (props.has("shadowMapResolution")) set_value("shadowMapResolution", props.get_float("shadowMapResolution", 2048.0f));
     if (props.has("shadowIntervalSize")) set_value("shadowIntervalSize", props.get_float("shadowIntervalSize", 2.0f));
     if (props.has("sunPathRotation")) set_value("sunPathRotation", props.get_float("sunPathRotation", -40.0f));
+    expressions_.load_from_properties(props);
 }
 
 void IrisUniforms::set_directives(const PackDirectives& directives) {
@@ -310,6 +311,15 @@ void IrisUniforms::update_frame(const FrameInputs& in) {
     set_value("worldDay", static_cast<float>(gpu_.worldDay));
     set_value("moonPhase", static_cast<float>(gpu_.moonPhase));
     set_value("cloudTime", gpu_.cloudTime);
+    set_value("frameTime", gpu_.frameTime);
+    set_value("frameTimeCounter", gpu_.frameTimeCounter);
+    set_value("rainStrength", gpu_.rainStrength);
+    set_value("wetness", gpu_.wetness);
+    set_value("worldTime", static_cast<float>(gpu_.worldTime));
+    set_value("cameraPositionX", gpu_.cameraPosition[0]);
+    set_value("cameraPositionY", gpu_.cameraPosition[1]);
+    set_value("cameraPositionZ", gpu_.cameraPosition[2]);
+    expressions_.evaluate_all(values_, dt);
 }
 
 IrisGles::IrisGles() {

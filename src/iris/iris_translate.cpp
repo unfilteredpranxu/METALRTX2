@@ -745,7 +745,9 @@ std::string normalize_glsl_to_320es(const std::string& source,
                     if (is_sampler_type(utype)) {
                         uint32_t bind = next_sampler_binding++;
                         if (out_bindings) {
-                            out_bindings->push_back(classify_iris_sampler(uname, bind));
+                            SamplerBinding sb = classify_iris_sampler(uname, bind);
+                            sb.is_shadow_sampler = (utype == "sampler2DShadow");
+                            out_bindings->push_back(std::move(sb));
                         }
                         emitted << "layout(binding = " << bind << ") uniform highp " << utype << " " << uname << ";\n";
                         handled_any = true;
@@ -775,7 +777,7 @@ std::string normalize_glsl_to_320es(const std::string& source,
                 }
                 bool track_var = (stage == ShaderStage::Fragment && mapped_dir == "in") ||
                                  (stage == ShaderStage::Vertex && mapped_dir == "out");
-                if (track_var) {
+                if (track_var && stage != ShaderStage::Compute) {
                     for (const auto& vname : vnames) {
                         uint32_t loc = 0;
                         if (fixed_varying_locations) {

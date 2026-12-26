@@ -29,6 +29,7 @@ add_library(metalrtx_core STATIC
     src/iris/pbr_atlas.cpp
     src/iris/iris_block_entity.cpp
     src/iris/iris_program_exec.cpp
+    src/iris/iris_expr.cpp
     src/iris/shadow_and_world.cpp
     src/iris/world_replay.cpp
     src/iris/iris_pipeline.cpp

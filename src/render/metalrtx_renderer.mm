@@ -524,6 +524,7 @@ void MetalRenderer::set_device(id<MTLDevice> device) {
     if (!device || device_ == device) return;
     device_ = device;
     pipeline_cache_ = [NSMutableDictionary dictionary];
+    compute_cache_ = [NSMutableDictionary dictionary];
     for (int i = 0; i < 3; ++i) {
         uniform_ring_[i] = [device_ newBufferWithLength:sizeof(metalrtx_iris::IrisFrameUniforms)
                                                 options:MTLResourceStorageModeShared];
@@ -554,6 +555,7 @@ void MetalRenderer::configure_plan(const metalrtx_iris::IrisPipelinePlan& plan,
                                    const std::map<std::string, std::string>& option_overrides) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     gles_.configure(plan);
+    gles_.uniforms().set_properties(files.shaders_properties);
     pack_files_ = files;
     option_overrides_ = option_overrides;
     has_pack_files_ = true;
@@ -563,9 +565,8 @@ void MetalRenderer::configure_plan(const metalrtx_iris::IrisPipelinePlan& plan,
     height_ = 0;
     translated_pass_cache_.clear();
     translated_world_cache_.clear();
-    if (pipeline_cache_) {
-        [pipeline_cache_ removeAllObjects];
-    }
+    if (pipeline_cache_) [pipeline_cache_ removeAllObjects];
+    if (compute_cache_) [compute_cache_ removeAllObjects];
 }
 
 void MetalRenderer::set_scene_depth(id<MTLTexture> depth_tex) {
@@ -612,6 +613,15 @@ void MetalRenderer::ensure_noise_and_sampler() {
         sd.tAddressMode = MTLSamplerAddressModeRepeat;
         sd.rAddressMode = MTLSamplerAddressModeRepeat;
         linear_repeat_sampler_ = [device_ newSamplerStateWithDescriptor:sd];
+    }
+    if (!shadow_compare_sampler_) {
+        MTLSamplerDescriptor* cd = [[MTLSamplerDescriptor alloc] init];
+        cd.minFilter = MTLSamplerMinMagFilterLinear;
+        cd.magFilter = MTLSamplerMinMagFilterLinear;
+        cd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        cd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        cd.compareFunction = MTLCompareFunctionLessEqual;
+        shadow_compare_sampler_ = [device_ newSamplerStateWithDescriptor:cd];
     }
     if (!noisetex_) {
         constexpr NSUInteger kSize = 256;
@@ -699,6 +709,29 @@ void MetalRenderer::prewarm_world_stage_diagnostics_locked() {
             autolog::log_line("IRIS_WORLD_EXC", std::string(sname) + ": " + ex.what());
         } catch (...) {
             autolog::log_line("IRIS_WORLD_EXC", std::string(sname) + ": unknown exception");
+        }
+    }
+
+    // Diagnose compute stages (shadowcomp, prepare*.csh, deferred*.csh, composite*.csh)
+    for (const auto& st : gles_.plan().stages) {
+        if (!st.enabled || st.compute_source.empty()) continue;
+        try {
+            metalrtx_iris::GlslPreprocessor cpp;
+            metalrtx_iris::configure_iris_preprocessor(cpp, pack_files_, option_overrides_);
+            metalrtx_iris::TranslatedShader comp;
+            std::string cerr;
+            if (metalrtx_iris::translate_iris_shader(
+                    st.compute_source, metalrtx_iris::ShaderStage::Compute,
+                    st.name + ".csh", cpp, comp, cerr) && comp.used_spirv_cross) {
+                autolog::log_line("IRIS_COMP_OK", st.name + ".csh -> " +
+                                  std::to_string(comp.metal_msl_source.size()) + "B MSL");
+            } else {
+                autolog::log_line("IRIS_COMP_ERR", st.name + ".csh: " + (cerr.empty() ? "no MSL" : cerr));
+            }
+        } catch (const std::exception& ex) {
+            autolog::log_line("IRIS_COMP_EXC", st.name + ": " + ex.what());
+        } catch (...) {
+            autolog::log_line("IRIS_COMP_EXC", st.name + ": unknown exception");
         }
     }
 }
@@ -799,6 +832,31 @@ id<MTLRenderPipelineState> MetalRenderer::pipeline_for(const std::string& cache_
     return pso;
 }
 
+id<MTLComputePipelineState> MetalRenderer::compute_pipeline_for(const std::string& cache_key,
+                                                                NSString* comp_msl,
+                                                                NSString* comp_entry) {
+    if (!device_ || !comp_msl || !comp_entry) return nil;
+    NSString* key = [NSString stringWithUTF8String:cache_key.c_str()];
+    id<MTLComputePipelineState> cached = compute_cache_[key];
+    if (cached) return cached;
+
+    NSError* err = nil;
+    id<MTLLibrary> lib = [device_ newLibraryWithSource:comp_msl options:nil error:&err];
+    if (!lib) {
+        std::string es = (err && err.localizedDescription && err.localizedDescription.UTF8String)
+            ? err.localizedDescription.UTF8String : "comp compile error";
+        autolog::log_line("MSL_CERR", cache_key + ": " + es);
+        return nil;
+    }
+    id<MTLFunction> fn = [lib newFunctionWithName:comp_entry];
+    if (!fn) return nil;
+    err = nil;
+    id<MTLComputePipelineState> pso = [device_ newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) return nil;
+    compute_cache_[key] = pso;
+    return pso;
+}
+
 id<MTLRenderPipelineState> MetalRenderer::pipeline_for_pair(const std::string& cache_key,
                                                             NSString* vert_msl,
                                                             NSString* vert_entry,
@@ -868,6 +926,31 @@ id<MTLRenderPipelineState> MetalRenderer::pipeline_for_pair(const std::string& c
         }
     }
     pipeline_cache_[key] = pso;
+    return pso;
+}
+
+id<MTLComputePipelineState> MetalRenderer::compute_pipeline_for(const std::string& cache_key,
+                                                                NSString* comp_msl,
+                                                                NSString* comp_entry) {
+    if (!device_ || !comp_msl || !comp_entry) return nil;
+    NSString* key = [NSString stringWithUTF8String:cache_key.c_str()];
+    id<MTLComputePipelineState> cached = compute_cache_[key];
+    if (cached) return cached;
+
+    NSError* err = nil;
+    id<MTLLibrary> lib = [device_ newLibraryWithSource:comp_msl options:nil error:&err];
+    if (!lib) {
+        std::string es = (err && err.localizedDescription && err.localizedDescription.UTF8String)
+            ? err.localizedDescription.UTF8String : "comp compile error";
+        autolog::log_line("MSL_CERR", cache_key + ": " + es);
+        return nil;
+    }
+    id<MTLFunction> fn = [lib newFunctionWithName:comp_entry];
+    if (!fn) return nil;
+    err = nil;
+    id<MTLComputePipelineState> pso = [device_ newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) return nil;
+    compute_cache_[key] = pso;
     return pso;
 }
 
@@ -1092,6 +1175,9 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
                     break;
             }
             if (tex) [enc setFragmentTexture:tex atIndex:sb.binding];
+            if (sb.is_shadow_sampler && shadow_compare_sampler_ && sb.binding < 16) {
+                [enc setFragmentSamplerState:shadow_compare_sampler_ atIndex:sb.binding];
+            }
         }
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];

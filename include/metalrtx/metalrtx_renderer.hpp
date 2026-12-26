@@ -64,6 +64,11 @@ public:
                                                  const std::vector<MTLPixelFormat>& color_formats,
                                                  MTLPixelFormat depth_format);
 
+    /// Compiles and caches a compute kernel MSL shader (shadowcomp / prepare*.csh).
+    id<MTLComputePipelineState> compute_pipeline_for(const std::string& cache_key,
+                                                     NSString* comp_msl,
+                                                     NSString* comp_entry);
+
     /// Uploads current IrisFrameUniforms, seeds colortex0, and executes enabled deferred/composite/final passes.
     void execute_frame_passes(id<MTLCommandBuffer> command_buffer,
                               id<MTLTexture> drawable_texture,
@@ -102,12 +107,14 @@ private:
     id<MTLTexture> white_tex_ = nil;
     id<MTLTexture> last_scene_depth_ = nil;
     id<MTLSamplerState> linear_repeat_sampler_ = nil;
+    id<MTLSamplerState> shadow_compare_sampler_ = nil;
     id<MTLBuffer> uniform_ring_[3]{};
     id<MTLBuffer> plain_uniform_ring_[3]{};
     NSUInteger frame_slot_ = 0;
 
     mutable std::mutex state_mutex_;
     NSMutableDictionary<NSString*, id<MTLRenderPipelineState>>* pipeline_cache_ = nil;
+    NSMutableDictionary<NSString*, id<MTLComputePipelineState>>* compute_cache_ = nil;
     std::unordered_map<std::string, CachedIrisPassProgram> translated_pass_cache_;
     std::unordered_map<std::string, CachedIrisPassProgram> translated_world_cache_;
 };

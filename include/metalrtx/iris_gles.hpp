@@ -1,4 +1,5 @@
 #pragma once
+#include "metalrtx/iris_expr.hpp"
 #include "metalrtx/iris_pipeline.hpp"
 #include <cstdint>
 #include <map>
@@ -126,6 +127,7 @@ public:
 
 private:
     std::map<std::string, float> values_;
+    IrisExpressionStore expressions_;
     IrisFrameUniforms gpu_{};
     bool has_previous_ = false;
 };

@@ -5,6 +5,7 @@
 #include "metalrtx/draw_capture.hpp"
 #include "metalrtx/glsl_preprocessor.hpp"
 #include "metalrtx/iris_block_entity.hpp"
+#include "metalrtx/iris_expr.hpp"
 #include "metalrtx/iris_gles.hpp"
 #include "metalrtx/iris_pipeline.hpp"
 #include "metalrtx/iris_program_exec.hpp"
@@ -1017,6 +1018,70 @@ void test_milestone12_varying_matching_and_plain_ubo_fill() {
     assert(metalrtx_iris::find_msl_uniform_buffer_slot(msl_sample, "Missing") == -1);
 }
 
+void test_milestone13_expr_shadow_and_compute() {
+    // 1. IrisExpressionStore (uniform.*, variable.*, if(), smooth(), clamp(), trig, div-zero safe)
+    metalrtx_iris::ShaderOptionStore props;
+    props.parse(
+        "variable.float.isDay = if(sunAngle < 0.5, 1.0, 0.0)\n"
+        "uniform.float.dayMix = smooth(isDay, 1.0, 1.0)\n"
+        "uniform.float.pulse = clamp(sin(pi * 0.5) + 0.5, 0.0, 1.0)\n"
+        "uniform.int.stepped = if(rainStrength > 0.5, 2, 1)\n"
+        "uniform.bool.isWet = wetness > 0.2\n"
+        "uniform.float.safeDiv = 1.0 / 0.0\n"
+    );
+    metalrtx_iris::IrisExpressionStore exprs;
+    exprs.load_from_properties(props);
+    assert(exprs.count() == 6);
+
+    std::map<std::string, float> env = {
+        { "sunAngle", 0.25f }, { "rainStrength", 0.8f }, { "wetness", 0.35f }
+    };
+    exprs.evaluate_all(env, 0.5f);
+    assert(approx(env["isDay"], 1.0f));
+    assert(approx(env["dayMix"], 1.0f));
+    assert(approx(env["pulse"], 1.0f));
+    assert(approx(env["stepped"], 2.0f));
+    assert(approx(env["isWet"], 1.0f));
+    assert(approx(env["safeDiv"], 0.0f));
+
+    // Flip to night and verify smooth() interpolates smoothly instead of jumping
+    env["sunAngle"] = 0.75f;
+    exprs.evaluate_all(env, 1.0f);
+    assert(approx(env["isDay"], 0.0f));
+    assert(approx(env["dayMix"], 0.5f, 0.02f)); // exp2(-1/1) = 0.5
+
+    // 2. IrisUniforms integration
+    metalrtx_iris::IrisUniforms u;
+    u.set_properties(props);
+    metalrtx_iris::FrameInputs fi{};
+    metalrtx_windows::mat4_identity(fi.model_view);
+    metalrtx_windows::mat4_identity(fi.projection);
+    metalrtx_windows::mat4_identity(fi.shadow_model_view);
+    metalrtx_windows::mat4_identity(fi.shadow_projection);
+    fi.world_time = 6000;
+    fi.rain_strength = 0.9f;
+    u.update_frame(fi);
+    assert(approx(u.value("stepped"), 2.0f));
+
+    // 3. sampler2DShadow flag & Compute stage normalization (no frag outputs injected)
+    std::string f_sh =
+        "#version 120\n"
+        "uniform sampler2DShadow shadowtex0;\n"
+        "void main() { gl_FragColor = shadow2D(shadowtex0, vec3(0.5)); }\n";
+    std::vector<metalrtx_iris::SamplerBinding> sbs;
+    metalrtx_iris::normalize_glsl_to_320es(f_sh, metalrtx_iris::ShaderStage::Fragment, &sbs);
+    assert(sbs.size() == 1 && sbs[0].is_shadow_sampler == true);
+    assert(sbs[0].semantic == metalrtx_iris::SamplerSemantic::Shadowtex);
+
+    metalrtx_iris::GlslPreprocessor cpp;
+    metalrtx_iris::TranslatedShader comp;
+    std::string err;
+    std::string csrc = "#version 430\nlayout(local_size_x = 8, local_size_y = 8) in;\nvoid main() {}\n";
+    assert(metalrtx_iris::translate_iris_shader(csrc, metalrtx_iris::ShaderStage::Compute, "shadowcomp.csh", cpp, comp, err));
+    assert(comp.glsl_es_source.find("ml_frag_color") == std::string::npos);
+    assert(comp.glsl_es_source.find("local_size_x = 8") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -1037,6 +1102,7 @@ int main() {
     test_milestone10_uniforms_lens_options_and_replay();
     test_milestone11_comma_decls_and_directives();
     test_milestone12_varying_matching_and_plain_ubo_fill();
-    std::printf("All MetalRTX Milestone 12 tests PASSED.\n");
+    test_milestone13_expr_shadow_and_compute();
+    std::printf("All MetalRTX Milestone 13 tests PASSED.\n");
     return 0;
 }
