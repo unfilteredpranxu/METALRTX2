@@ -12,6 +12,12 @@ on:
         default: "true"
         type: choice
         options: [ "true", "false" ]
+      enable_spirv_opt:
+        description: "Link Khronos SPIRV-Tools optimizer passes (RegisterPerformancePasses)"
+        required: false
+        default: "true"
+        type: choice
+        options: [ "true", "false" ]
       macos_runner:
         description: "macOS runner pool to use"
         required: false
@@ -45,7 +51,7 @@ jobs:
 
   build-ios:
     name: Build iOS ARM64 MetalRTX.dylib (macOS)
-    runs-on: ${{ github.event.inputs.macos_runner || 'macos-15' }}
+    runs-on: ${{ github.event.inputs.macos_runner || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -55,6 +61,7 @@ jobs:
       - name: Configure iOS ARM64 CMake (Xcode)
         run: |
           FETCH_OPT="${{ github.event.inputs.fetch_upstream_shaders || 'true' }}"
+          SPIRV_OPT="${{ github.event.inputs.enable_spirv_opt || 'true' }}"
           cmake -B build-ios -G Xcode \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -63,7 +70,8 @@ jobs:
             -DMETALRTX_BUILD_TESTS=OFF \
             -DMETALRTX_ENABLE_UI=ON \
             -DMETALRTX_ENABLE_LOGGING=ON \
-            -DMETALRTX_FETCH_UPSTREAM_SHADERS="$( [ "$FETCH_OPT" = "true" ] && echo ON || echo OFF )"
+            -DMETALRTX_FETCH_UPSTREAM_SHADERS="$( [ "$FETCH_OPT" = "true" ] && echo ON || echo OFF )" \
+            -DMETALRTX_ENABLE_SPIRV_OPT="$( [ "$SPIRV_OPT" = "true" ] && echo ON || echo OFF )"
 
       - name: Build Release MetalRTX.dylib
         run: cmake --build build-ios --config Release -- -sdk iphoneos CODE_SIGNING_ALLOWED=NO -jobs "$(sysctl -n hw.ncpu)"

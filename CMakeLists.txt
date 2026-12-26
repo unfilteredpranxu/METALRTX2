@@ -9,6 +9,7 @@ option(METALRTX_BUILD_TESTS "Build cross-platform C++ unit tests" ON)
 option(METALRTX_ENABLE_UI "Build Material 3 UIKit overlay (iOS/Apple only)" ON)
 option(METALRTX_ENABLE_LOGGING "Enable os_log diagnostics" ON)
 option(METALRTX_FETCH_UPSTREAM_SHADERS "Fetch glslang, SPIRV-Cross, and stb_image via FetchContent" OFF)
+option(METALRTX_ENABLE_SPIRV_OPT "Fetch SPIRV-Tools & SPIRV-Headers to optimize translated SPIR-V" OFF)
 
 find_package(ZLIB REQUIRED)
 
@@ -30,8 +31,13 @@ add_library(metalrtx_core STATIC
     src/iris/iris_block_entity.cpp
     src/iris/iris_program_exec.cpp
     src/iris/iris_expr.cpp
+    src/iris/spirv_rewriter.cpp
+    src/iris/glsl_rewriter.cpp
+    src/iris/iris_cache.cpp
+    src/iris/iris_atlas_match.cpp
     src/iris/shadow_and_world.cpp
     src/iris/world_replay.cpp
+    src/iris/world_draw_runtime.cpp
     src/iris/iris_pipeline.cpp
     src/iris/iris_translate.cpp
     src/iris/iris_gles.cpp
@@ -52,7 +58,28 @@ if(METALRTX_FETCH_UPSTREAM_SHADERS)
     set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
     set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
     set(ENABLE_CTEST OFF CACHE BOOL "" FORCE)
-    set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+    if(METALRTX_ENABLE_SPIRV_OPT)
+        set(ENABLE_OPT ON CACHE BOOL "" FORCE)
+        set(ALLOW_EXTERNAL_SPIRV_TOOLS ON CACHE BOOL "" FORCE)
+        set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
+        set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
+        set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
+        set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
+        set(SPIRV-Headers_SOURCE_DIR "" CACHE PATH "" FORCE)
+        FetchContent_Declare(SPIRV-Headers
+            GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Headers.git
+            GIT_TAG        main
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_Declare(SPIRV-Tools
+            GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Tools.git
+            GIT_TAG        main
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(SPIRV-Headers SPIRV-Tools)
+    else()
+        set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+    endif()
 
     FetchContent_Declare(spirv_cross
         GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Cross.git
@@ -83,11 +110,23 @@ if(METALRTX_FETCH_UPSTREAM_SHADERS)
     if(TARGET SPIRV)
         target_link_libraries(metalrtx_core PUBLIC SPIRV)
     endif()
+    if(METALRTX_ENABLE_SPIRV_OPT AND TARGET SPIRV-Tools-opt)
+        target_compile_definitions(metalrtx_core PUBLIC METALRTX_HAS_SPIRV_OPT=1)
+        target_link_libraries(metalrtx_core PUBLIC SPIRV-Tools-opt)
+        if(TARGET SPIRV-Tools-static)
+            target_link_libraries(metalrtx_core PUBLIC SPIRV-Tools-static)
+        elseif(TARGET SPIRV-Tools)
+            target_link_libraries(metalrtx_core PUBLIC SPIRV-Tools)
+        endif()
+    endif()
     target_include_directories(metalrtx_core PUBLIC
         "${glslang_SOURCE_DIR}"
         "${spirv_cross_SOURCE_DIR}"
         "${stb_SOURCE_DIR}"
     )
+    if(METALRTX_ENABLE_SPIRV_OPT AND DEFINED spirv-tools_SOURCE_DIR)
+        target_include_directories(metalrtx_core PUBLIC "${spirv-tools_SOURCE_DIR}/include")
+    endif()
 endif()
 
 if(METALRTX_BUILD_TESTS)

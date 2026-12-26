@@ -1,5 +1,7 @@
 #include "metalrtx/iris_translate.hpp"
+#include "metalrtx/glsl_rewriter.hpp"
 #include "metalrtx/metal_translator.hpp"
+#include "metalrtx/spirv_rewriter.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -11,6 +13,9 @@
 #include <glslang/Public/ResourceLimits.h>
 #include <SPIRV/GlslangToSpv.h>
 #include <spirv_msl.hpp>
+#ifdef METALRTX_HAS_SPIRV_OPT
+#include <spirv-tools/optimizer.hpp>
+#endif
 #endif
 
 namespace metalrtx_iris {
@@ -883,8 +888,9 @@ bool translate_iris_shader(const std::string& raw_source,
         return false;
     }
 
-    out_shader.glsl_es_source = normalize_glsl_to_320es(
-        preprocessed, stage, &out_shader.sampler_bindings, &out_shader.varyings, fixed_varying_locations);
+    out_shader.glsl_es_source = rewrite_glsl_tokens(
+        normalize_glsl_to_320es(
+            preprocessed, stage, &out_shader.sampler_bindings, &out_shader.varyings, fixed_varying_locations));
     scan_uniforms(out_shader.glsl_es_source, out_shader.uniforms, out_shader.samplers);
 
     // Pack loose scalar/vector/matrix uniforms into std140 MLPlainUniforms block
@@ -933,6 +939,23 @@ bool translate_iris_shader(const std::string& raw_source,
 
     std::vector<uint32_t> spirv;
     glslang::GlslangToSpv(*program.getIntermediate(lang), spirv);
+
+#ifdef METALRTX_HAS_SPIRV_OPT
+    // Run real Khronos SPIRV-Tools performance optimization passes to reduce
+    // register pressure and dead code on iOS Metal GPUs.
+    {
+        spvtools::Optimizer spv_opt(SPV_ENV_VULKAN_1_1);
+        spv_opt.RegisterPerformancePasses();
+        std::vector<uint32_t> optimized;
+        if (spv_opt.Run(spirv.data(), spirv.size(), &optimized) && !optimized.empty()) {
+            spirv.swap(optimized);
+        }
+    }
+#endif
+
+    // Inspect raw SPIR-V bindings/hazards before compiling to iOS Metal MSL.
+    auto spv_report = inspect_spirv_bindings(spirv);
+    (void)spv_report;
 
     spirv_cross::CompilerMSL msl_compiler(std::move(spirv));
     spirv_cross::CompilerMSL::Options opts;

@@ -4,7 +4,10 @@
 #include "metalrtx/debug_save.hpp"
 #include "metalrtx/draw_capture.hpp"
 #include "metalrtx/glsl_preprocessor.hpp"
+#include "metalrtx/glsl_rewriter.hpp"
+#include "metalrtx/iris_atlas_match.hpp"
 #include "metalrtx/iris_block_entity.hpp"
+#include "metalrtx/iris_cache.hpp"
 #include "metalrtx/iris_expr.hpp"
 #include "metalrtx/iris_gles.hpp"
 #include "metalrtx/iris_pipeline.hpp"
@@ -17,6 +20,8 @@
 #include "metalrtx/rain_fix.hpp"
 #include "metalrtx/shader_options.hpp"
 #include "metalrtx/shadow_and_world.hpp"
+#include "metalrtx/spirv_rewriter.hpp"
+#include "metalrtx/world_draw_runtime.hpp"
 #include "metalrtx/world_replay.hpp"
 #include "metalrtx/zip_reader.hpp"
 #include <cassert>
@@ -1082,6 +1087,130 @@ void test_milestone13_expr_shadow_and_compute() {
     assert(comp.glsl_es_source.find("local_size_x = 8") != std::string::npos);
 }
 
+void test_milestones_14_to_17() {
+    // M14a: Raw SPIR-V binding & hazard inspector
+    // Minimal valid SPIR-V: OpTypeImage(1), OpTypePointer(2, UniformConstant, 1),
+    // OpVariable(3, ptr=2, UniformConstant), OpDecorate(3, Binding, 4),
+    // OpTypeImage(4, sampled=2 storage), OpTypePointer(5, UniformConstant, 4),
+    // OpVariable(6, ptr=5, UniformConstant), OpDecorate(6, Binding, 4) -> hazard!
+    std::vector<uint32_t> spv;
+    auto push_op = [&](uint16_t op, std::initializer_list<uint32_t> operands) {
+        uint32_t wc = static_cast<uint32_t>(1 + operands.size());
+        spv.push_back((wc << 16) | op);
+        for (uint32_t v : operands) spv.push_back(v);
+    };
+    spv.push_back(0x07230203u); // header
+    spv.push_back(0x00010300u); // version 1.3
+    spv.push_back(0u);          // generator
+    spv.push_back(10u);         // bound
+    spv.push_back(0u);          // schema
+    push_op(71, { 3, 33, 4 });  // OpDecorate %3 Binding 4
+    push_op(71, { 6, 33, 4 });  // OpDecorate %6 Binding 4 (overlap hazard!)
+    push_op(25, { 1, 9, 1, 0, 0, 0, 1 }); // OpTypeImage %1 sampled=1 2D
+    push_op(32, { 2, 0, 1 });             // OpTypePointer %2 UniformConstant %1
+    push_op(59, { 2, 3, 0 });             // OpVariable %3
+    push_op(25, { 4, 9, 1, 0, 0, 0, 2 }); // OpTypeImage %4 sampled=2 storage 2D
+    push_op(32, { 5, 0, 4 });             // OpTypePointer %5 UniformConstant %4
+    push_op(59, { 5, 6, 0 });             // OpVariable %6
+    auto rep = metalrtx_iris::inspect_spirv_bindings(spv);
+    assert(rep.valid);
+    assert(rep.sampled_image_bindings.size() == 1 && rep.sampled_image_bindings[0] == 4);
+    assert(rep.storage_image_bindings.size() == 1 && rep.storage_image_bindings[0] == 4);
+    assert(rep.has_read_write_hazard);
+
+    // M14b: Software linear filter rewriter
+    std::map<std::string, int> modes = { { "noisetex", 1 } };
+    std::string lin = metalrtx_iris::apply_linear_filter_rewrite(
+        "#version 320 es\nprecision highp float;\nvec4 f(){return texture(noisetex, uv);}\n", modes);
+    assert(lin.find("vec4 ml_sample_linear(") != std::string::npos);
+    assert(lin.find("ml_sample_linear(noisetex, uv)") != std::string::npos);
+
+    // M14c: Extended GL internal format table
+    bool ok = false;
+    assert(metalrtx_gl::iris_gl_format_to_colortex(0x8C3Du, &ok) == metalrtx_iris::ColortexFormat::R11G11B10F && ok);
+    assert(metalrtx_gl::iris_gl_format_to_colortex(0x8CACu, &ok) == metalrtx_iris::ColortexFormat::R32F && ok);
+
+    // M15: Full GLSL lexer & token rewriter
+    std::string rewritten = metalrtx_iris::rewrite_glsl_tokens(
+        "#version 320 es\nprecision highp float;\n"
+        "float k[3] = float[3](1, 2, 3);\n"
+        "float helper(float x) { return pow(x, 2) + gl_LightSource[0].diffuse.r; }\n"
+        "void main() { vec4 v = vec4(0, 0, 0, 1); }\n");
+    assert(rewritten.find("float[3](1.0, 2.0, 3.0)") != std::string::npos);
+    assert(rewritten.find("pow(x, 2.0)") != std::string::npos);
+    assert(rewritten.find("vec4(0.0, 0.0, 0.0, 1.0)") != std::string::npos);
+    assert(rewritten.find("MLLightSourceParams") != std::string::npos);
+    assert(rewritten.find("ml_LightSource[0]") != std::string::npos);
+    auto fns = metalrtx_iris::list_glsl_functions(rewritten);
+    assert(fns.size() == 2 && fns[0] == "helper" && fns[1] == "main");
+
+    // M16a: Full IrisCacheEntry round-trip + atomic disk persistence
+    metalrtx_iris::IrisFiles cf;
+    cf.files["world0/final.fsh"] = "void main(){}";
+    std::string ckey = metalrtx_iris::make_pack_cache_key(cf, 0, { { "BLOOM", "true" } });
+    assert(ckey.size() == 16);
+    metalrtx_iris::IrisCacheEntry entry;
+    entry.pack_path = "test.zip";
+    entry.pack_fingerprint = ckey;
+    entry.options_digest = "abcd";
+    entry.dimension = 0;
+    metalrtx_iris::CachedMetalProgram cp;
+    cp.key = "final";
+    cp.stages.push_back({ "main0", "fragment float4 main0(){return float4(1);}", { 0 } });
+    entry.programs.push_back(cp);
+    std::string tmp_dir = (std::filesystem::temp_directory_path() / "metalrtx_m16_cache").string();
+    std::string err;
+    assert(metalrtx_iris::iris_cache_save(tmp_dir, entry, err));
+    metalrtx_iris::IrisCacheEntry loaded;
+    assert(metalrtx_iris::iris_cache_load(tmp_dir, ckey, loaded));
+    assert(loaded.programs.size() == 1 && loaded.programs[0].key == "final");
+    std::filesystem::remove_all(tmp_dir);
+
+    // M16b: Atlas cell matcher + block ID + light level table
+    metalrtx_iris::ShaderOptionStore bp;
+    bp.parse("block.10042 = minecraft:glowstone minecraft:sea_lantern\n");
+    metalrtx_iris::BlockIdTable ids;
+    ids.parse(bp);
+    assert(ids.find_id("glowstone") == 10042);
+    assert(metalrtx_iris::lookup_block_light_level("glowstone") == 15);
+    assert(metalrtx_iris::lookup_block_light_level("soul_torch") == 10);
+    assert(metalrtx_iris::lookup_block_light_level("magma") == 3);
+    uint8_t atlas[4 * 4 * 4];
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            uint8_t v = (x < 2) ? 30 : 220;
+            size_t idx = static_cast<size_t>(y * 4 + x) * 4;
+            atlas[idx] = atlas[idx+1] = atlas[idx+2] = v; atlas[idx+3] = 255;
+        }
+    }
+    uint64_t gsig = metalrtx_iris::compute_tile_signature(atlas, 4, 4);
+    std::map<uint64_t, std::string> sigs = { { gsig, "glowstone" } };
+    auto cells = metalrtx_iris::match_atlas_cells(atlas, 4, 4, 4, sigs, ids);
+    assert(cells.size() == 1 && cells[0].block_id == 10042 && cells[0].light_level == 15);
+
+    // M17: MLIrisDrawUniforms + frustum culling + world render-state planner
+    float id[16], mv[16];
+    metalrtx_windows::mat4_identity(id);
+    metalrtx_windows::mat4_identity(mv);
+    mv[12] = 5.0f;
+    auto draw_u = metalrtx_iris::build_iris_draw_uniforms(mv, id, id);
+    assert(approx(draw_u.ml_MVP[12], 5.0f));
+    auto planes = metalrtx_iris::extract_frustum_planes(id);
+    float bmin[3] = { -0.5f, -0.5f, 0.2f }, bmax[3] = { 0.5f, 0.5f, 0.8f };
+    float omin[3] = { 5.0f, 5.0f, 5.0f }, omax[3] = { 6.0f, 6.0f, 6.0f };
+    assert(metalrtx_iris::aabb_in_frustum(planes, bmin, bmax));
+    assert(!metalrtx_iris::aabb_in_frustum(planes, omin, omax));
+
+    metalrtx_iris::WorldPassBatch wb;
+    wb.kind = metalrtx_iris::WorldPassKind::WaterTranslucent;
+    wb.iris_stage = "gbuffers_water";
+    metalrtx_iris::WorldDrawRecord wd{}; wd.vertex_or_index_count = 36;
+    wb.draws.push_back(wd);
+    metalrtx_iris::IrisPipelinePlan empty_plan;
+    auto states = metalrtx_iris::plan_world_pass_states({ wb }, empty_plan);
+    assert(states.size() == 1 && states[0].alpha_blend && !states[0].depth_write);
+}
+
 } // namespace
 
 int main() {
@@ -1103,6 +1232,7 @@ int main() {
     test_milestone11_comma_decls_and_directives();
     test_milestone12_varying_matching_and_plain_ubo_fill();
     test_milestone13_expr_shadow_and_compute();
-    std::printf("All MetalRTX Milestone 13 tests PASSED.\n");
+    test_milestones_14_to_17();
+    std::printf("All MetalRTX Milestones 1-17 tests PASSED.\n");
     return 0;
 }
