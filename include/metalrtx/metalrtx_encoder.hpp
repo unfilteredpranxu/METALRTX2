@@ -1,6 +1,7 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "metalrtx/bedrock_frame.hpp"
 #include "metalrtx/draw_capture.hpp"
 #include <array>
 #include <cstdint>
@@ -32,6 +33,10 @@ extern const char kFactsKey;
 /// Shared bounded per-frame draw ledger populated by MetalRTXEncoder.
 FrameDrawLedger& frame_draw_ledger();
 
+/// Consumes the latest live Bedrock _mtl_u camera/fog/time snapshot captured from terrain draws.
+bool get_live_camera(metalrtx_iris::BedrockCameraObservation& out_obs);
+void reset_live_camera_frame();
+
 /// Swizzles MTLDevice newLibraryWithSource:* to capture shader sources for classification.
 void shader_texts_hook(id<MTLDevice> device);
 
@@ -53,6 +58,15 @@ void tag_pipeline_state(id<MTLRenderPipelineState> pso,
 @property (nonatomic, assign) BOOL isEntity;
 @property (nonatomic, assign) uint32_t bedrockFlags;
 @property (nonatomic, assign) NSInteger primaryTextureIndex;
+// Exact Bedrock _mtl_u vertex uniform layout recovered via MTLRenderPipelineReflection
+@property (nonatomic, assign) BOOL hasLiveCameraLayout;
+@property (nonatomic, assign) NSInteger mtlUniformSlot;
+@property (nonatomic, assign) NSInteger uModelOffset;
+@property (nonatomic, assign) NSInteger uViewOffset;
+@property (nonatomic, assign) NSInteger uProjOffset;
+@property (nonatomic, assign) NSInteger fogColorOffset;
+@property (nonatomic, assign) NSInteger fogControlOffset;
+@property (nonatomic, assign) NSInteger viewPosTimeOffset;
 @end
 
 @interface MetalRTXDepthRule : NSObject

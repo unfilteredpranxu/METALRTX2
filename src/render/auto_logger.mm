@@ -97,6 +97,14 @@ void maybe_dump_frame_stats(uint64_t frame_index,
                             uint32_t pixel_format,
                             const game::FrameDrawStats& stats,
                             const std::string& pack_status,
+                            bool live_camera,
+                            int dimension,
+                            bool underwater,
+                            float cam_x,
+                            float cam_y,
+                            float cam_z,
+                            float fog_start,
+                            float fog_end,
                             float exposure,
                             float bloom,
                             float saturation,
@@ -113,13 +121,14 @@ void maybe_dump_frame_stats(uint64_t frame_index,
     std::string path = frame_dump_path();
     if (path.empty()) return;
 
-    char buf[1024];
+    char buf[1280];
     std::snprintf(
         buf, sizeof(buf),
         "timestamp=%s\n"
         "frame=%llu\n"
         "drawable=%ux%u format=%u\n"
         "pack_status=%s\n"
+        "live_camera=%d dim=%d underwater=%d cam=(%.2f,%.2f,%.2f) fog=(%.1f..%.1f)\n"
         "look=exposure:%.2f bloom:%.2f sat:%.2f contrast:%.2f vignette:%.2f\n"
         "draws_total=%u rejected=%u dropped=%u\n"
         "saw_terrain=%d saw_weather=%d saw_end_sky=%d\n"
@@ -128,6 +137,8 @@ void maybe_dump_frame_stats(uint64_t frame_index,
         static_cast<unsigned long long>(frame_index),
         width, height, pixel_format,
         pack_status.c_str(),
+        live_camera ? 1 : 0, dimension, underwater ? 1 : 0,
+        cam_x, cam_y, cam_z, fog_start, fog_end,
         exposure, bloom, saturation, contrast, vignette,
         stats.total_draws, stats.rejected_draws, stats.dropped_over_cap,
         stats.saw_terrain ? 1 : 0, stats.saw_weather ? 1 : 0, stats.saw_end_sky ? 1 : 0,

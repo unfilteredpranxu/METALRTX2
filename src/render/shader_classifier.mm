@@ -1,9 +1,12 @@
+#include "metalrtx/auto_logger.hpp"
 #include "metalrtx/bedrock_frame.hpp"
 #include "metalrtx/hooks.hpp"
 #include "metalrtx/metalrtx_encoder.hpp"
 #include "metalrtx/modules.hpp"
 #import <objc/runtime.h>
 #import <os/log.h>
+#include <atomic>
+#include <cstdio>
 
 namespace metalrtx::game {
 
@@ -75,6 +78,51 @@ void classify_text(NSString* text, MetalRTXFacts* facts) {
     }
 }
 
+NSInteger struct_member_offset(MTLStructType* st, NSString* name) {
+    if (!st || !name) return -1;
+    MTLStructMember* m = [st memberByName:name];
+    if (!m) return -1;
+    return static_cast<NSInteger>(m.offset);
+}
+
+void extract_mtl_u_layout(MTLStructType* st, NSUInteger slot, MetalRTXFacts* facts) {
+    if (!st || !facts) return;
+    NSInteger vOff = struct_member_offset(st, @"u_view");
+    NSInteger pOff = struct_member_offset(st, @"u_proj");
+    NSInteger mOff = struct_member_offset(st, @"u_model");
+    NSInteger fcOff = struct_member_offset(st, @"FogColor");
+    NSInteger fctrlOff = struct_member_offset(st, @"FogAndDistanceControl");
+    NSInteger vpOff = struct_member_offset(st, @"ViewPositionAndTime");
+
+    if (vOff >= 0 && pOff >= 0) {
+        facts.hasLiveCameraLayout = YES;
+        facts.mtlUniformSlot = static_cast<NSInteger>(slot);
+        facts.uModelOffset = mOff;
+        facts.uViewOffset = vOff;
+        facts.uProjOffset = pOff;
+        facts.fogColorOffset = fcOff;
+        facts.fogControlOffset = fctrlOff;
+        facts.viewPosTimeOffset = vpOff;
+        facts.isTerrain = YES;
+
+        static std::atomic<int> sLoggedLayouts{0};
+        if (sLoggedLayouts.fetch_add(1) < 6) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "Found _mtl_u slot=%ld u_model=%ld u_view=%ld u_proj=%ld FogColor=%ld FogCtrl=%ld ViewPosTime=%ld label=%s",
+                          static_cast<long>(slot),
+                          static_cast<long>(mOff),
+                          static_cast<long>(vOff),
+                          static_cast<long>(pOff),
+                          static_cast<long>(fcOff),
+                          static_cast<long>(fctrlOff),
+                          static_cast<long>(vpOff),
+                          (facts.label && facts.label.UTF8String) ? facts.label.UTF8String : "?");
+            autolog::log_line("REFL", buf);
+        }
+    }
+}
+
 void classify_reflection(MTLRenderPipelineReflection* reflection, MetalRTXFacts* facts) {
     if (!reflection) return;
     auto check_binding = [&](NSString* name, NSUInteger index, BOOL isTexture) {
@@ -92,6 +140,7 @@ void classify_reflection(MTLRenderPipelineReflection* reflection, MetalRTXFacts*
             facts.primaryTextureIndex = static_cast<NSInteger>(index);
         }
     };
+
     if (@available(iOS 16.0, *)) {
         for (id<MTLBinding> binding in reflection.fragmentBindings) {
             if (binding.type == MTLBindingTypeTexture) {
@@ -103,6 +152,13 @@ void classify_reflection(MTLRenderPipelineReflection* reflection, MetalRTXFacts*
         for (id<MTLBinding> binding in reflection.vertexBindings) {
             if (binding.type == MTLBindingTypeBuffer) {
                 check_binding(binding.name, binding.index, NO);
+                if ([binding.name isEqualToString:@"_mtl_u"] &&
+                    [binding conformsToProtocol:@protocol(MTLBufferBinding)]) {
+                    id<MTLBufferBinding> bb = static_cast<id<MTLBufferBinding>>(binding);
+                    if (bb.bufferDataType == MTLDataTypeStruct) {
+                        extract_mtl_u_layout(bb.bufferStructType, bb.index, facts);
+                    }
+                }
             }
         }
     } else {
@@ -118,6 +174,9 @@ void classify_reflection(MTLRenderPipelineReflection* reflection, MetalRTXFacts*
         for (MTLArgument* arg in reflection.vertexArguments) {
             if (arg.type == MTLArgumentTypeBuffer) {
                 check_binding(arg.name, arg.index, NO);
+                if ([arg.name isEqualToString:@"_mtl_u"] && arg.bufferDataType == MTLDataTypeStruct) {
+                    extract_mtl_u_layout(arg.bufferStructType, arg.index, facts);
+                }
             }
         }
 #pragma clang diagnostic pop
@@ -150,6 +209,13 @@ void tag_pipeline_state(id<MTLRenderPipelineState> pso,
     MetalRTXFacts* facts = [[MetalRTXFacts alloc] init];
     facts.label = desc.label ?: desc.fragmentFunction.name ?: desc.vertexFunction.name;
     facts.primaryTextureIndex = -1;
+    facts.mtlUniformSlot = -1;
+    facts.uModelOffset = -1;
+    facts.uViewOffset = -1;
+    facts.uProjOffset = -1;
+    facts.fogColorOffset = -1;
+    facts.fogControlOffset = -1;
+    facts.viewPosTimeOffset = -1;
 
     classify_text(desc.label, facts);
     classify_text(desc.vertexFunction.name, facts);

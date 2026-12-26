@@ -54,6 +54,8 @@ struct HookState {
     Hooks renderCommandEncoder;
     Hooks newPipelineState;
     Hooks newPipelineStateRefl;
+    Hooks newPipelineStateAsync;
+    Hooks newPipelineStateAsyncRefl;
     Hooks newDepthStencilState;
     Hooks newTexture;
 };
@@ -84,6 +86,26 @@ id hooked_render_command_encoder(id self, SEL _cmd, MTLRenderPassDescriptor* des
 }
 
 id hooked_new_pipeline_state(id self, SEL _cmd, MTLRenderPipelineDescriptor* desc, NSError** error) {
+    // Request argument + buffer-type reflection (options = 3) so _mtl_u camera offsets
+    // are captured even when Bedrock calls the non-reflection overload (matches 0x0000efd4).
+    if (!tInsideMetalRTX && desc &&
+        [self respondsToSelector:@selector(newRenderPipelineStateWithDescriptor:options:reflection:error:)]) {
+        auto reflOrig = reinterpret_cast<id (*)(id, SEL, MTLRenderPipelineDescriptor*, MTLPipelineOption, MTLRenderPipelineReflection* __autoreleasing *, NSError**)>(
+            state().newPipelineStateRefl.original_for(self));
+        if (reflOrig) {
+            MTLRenderPipelineReflection* __autoreleasing localRefl = nil;
+            id pso = reflOrig(self,
+                              @selector(newRenderPipelineStateWithDescriptor:options:reflection:error:),
+                              desc,
+                              static_cast<MTLPipelineOption>(MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo),
+                              &localRefl,
+                              error);
+            if (pso) {
+                game::tag_pipeline_state(pso, desc, localRefl);
+            }
+            return pso;
+        }
+    }
     using Fn = id (*)(id, SEL, MTLRenderPipelineDescriptor*, NSError**);
     auto orig = reinterpret_cast<Fn>(state().newPipelineState.original_for(self));
     id pso = orig ? orig(self, _cmd, desc, error) : nil;
@@ -102,12 +124,51 @@ id hooked_new_pipeline_state_refl(id self,
     using Fn = id (*)(id, SEL, MTLRenderPipelineDescriptor*, MTLPipelineOption, MTLRenderPipelineReflection**, NSError**);
     auto orig = reinterpret_cast<Fn>(state().newPipelineStateRefl.original_for(self));
     MTLRenderPipelineReflection* __autoreleasing localRefl = nil;
-    id pso = orig ? orig(self, _cmd, desc, options, reflection ? reflection : &localRefl, error) : nil;
-    if (pso && desc) {
+    MTLPipelineOption wantOpts = tInsideMetalRTX
+        ? options
+        : static_cast<MTLPipelineOption>(options | MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo);
+    id pso = orig ? orig(self, _cmd, desc, wantOpts, reflection ? reflection : &localRefl, error) : nil;
+    if (pso && desc && !tInsideMetalRTX) {
         MTLRenderPipelineReflection* usedRefl = reflection ? *reflection : localRefl;
         game::tag_pipeline_state(pso, desc, usedRefl);
     }
     return pso;
+}
+
+void hooked_new_pipeline_state_async_refl(id self,
+                                          SEL _cmd,
+                                          MTLRenderPipelineDescriptor* desc,
+                                          MTLPipelineOption options,
+                                          MTLNewRenderPipelineStateWithReflectionCompletionHandler handler) {
+    using Fn = void (*)(id, SEL, MTLRenderPipelineDescriptor*, MTLPipelineOption, MTLNewRenderPipelineStateWithReflectionCompletionHandler);
+    auto orig = reinterpret_cast<Fn>(state().newPipelineStateAsyncRefl.original_for(self));
+    if (!orig) return;
+    MTLRenderPipelineDescriptor* descCopy = desc ? [desc copy] : nil;
+    MTLPipelineOption wantOpts = tInsideMetalRTX
+        ? options
+        : static_cast<MTLPipelineOption>(options | MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo);
+    orig(self, _cmd, desc, wantOpts, ^(id<MTLRenderPipelineState> pso, MTLRenderPipelineReflection* refl, NSError* err) {
+        if (pso && descCopy) {
+            game::tag_pipeline_state(pso, descCopy, refl);
+        }
+        if (handler) handler(pso, refl, err);
+    });
+}
+
+void hooked_new_pipeline_state_async(id self,
+                                     SEL _cmd,
+                                     MTLRenderPipelineDescriptor* desc,
+                                     MTLNewRenderPipelineStateCompletionHandler handler) {
+    using Fn = void (*)(id, SEL, MTLRenderPipelineDescriptor*, MTLNewRenderPipelineStateCompletionHandler);
+    auto orig = reinterpret_cast<Fn>(state().newPipelineStateAsync.original_for(self));
+    if (!orig) return;
+    MTLRenderPipelineDescriptor* descCopy = desc ? [desc copy] : nil;
+    orig(self, _cmd, desc, ^(id<MTLRenderPipelineState> pso, NSError* err) {
+        if (pso && descCopy) {
+            game::tag_pipeline_state(pso, descCopy, nil);
+        }
+        if (handler) handler(pso, err);
+    });
 }
 
 id hooked_new_depth_state(id self, SEL _cmd, MTLDepthStencilDescriptor* desc) {
@@ -158,6 +219,7 @@ void run_will_present(id cmdBuf, id<MTLDrawable> drawable) {
 
     try {
         static uint64_t sFrameIndex = 0;
+        static metalrtx_iris::BedrockFrameTracker sCamTracker;
         ++sFrameIndex;
         auto stats = game::frame_draw_ledger().finish_frame();
         metalrtx_iris::FrameInputs inputs{};
@@ -168,6 +230,19 @@ void run_will_present(id cmdBuf, id<MTLDrawable> drawable) {
         inputs.view_width = static_cast<float>(tex.width);
         inputs.view_height = static_cast<float>(tex.height);
         inputs.rain_strength = stats.saw_weather ? 1.0f : 0.0f;
+
+        metalrtx_iris::BedrockCameraObservation obs{};
+        bool hasLiveCam = game::get_live_camera(obs);
+        int dim = 0;
+        bool underwater = false;
+        if (hasLiveCam) {
+            obs.end_sky_drawn = stats.saw_end_sky;
+            const auto& fst = sCamTracker.update(obs, inputs);
+            dim = static_cast<int>(fst.dimension);
+            underwater = fst.underwater;
+        }
+        game::reset_live_camera_frame();
+
         NSString* stStr = java_pack_status();
         autolog::maybe_dump_frame_stats(
             sFrameIndex,
@@ -176,6 +251,11 @@ void run_will_present(id cmdBuf, id<MTLDrawable> drawable) {
             static_cast<uint32_t>(tex.pixelFormat),
             stats,
             stStr.UTF8String ? stStr.UTF8String : "",
+            hasLiveCam,
+            dim,
+            underwater,
+            inputs.camera_pos[0], inputs.camera_pos[1], inputs.camera_pos[2],
+            inputs.fog_start, inputs.fog_end,
             1.0f, 0.35f, 1.12f, 1.06f, 0.18f);
         renderer::MetalRenderer::shared().execute_frame_passes(
             static_cast<id<MTLCommandBuffer>>(cmdBuf), tex, inputs);
@@ -238,6 +318,12 @@ void game_draws_hook(id<MTLDevice> device, Class commandBufferClass) {
     s.newPipelineStateRefl.add(devClass,
                                @selector(newRenderPipelineStateWithDescriptor:options:reflection:error:),
                                reinterpret_cast<IMP>(hooked_new_pipeline_state_refl));
+    s.newPipelineStateAsyncRefl.add(devClass,
+                                    @selector(newRenderPipelineStateWithDescriptor:options:completionHandler:),
+                                    reinterpret_cast<IMP>(hooked_new_pipeline_state_async_refl));
+    s.newPipelineStateAsync.add(devClass,
+                                @selector(newRenderPipelineStateWithDescriptor:completionHandler:),
+                                reinterpret_cast<IMP>(hooked_new_pipeline_state_async));
     s.newDepthStencilState.add(devClass,
                                @selector(newDepthStencilStateWithDescriptor:),
                                reinterpret_cast<IMP>(hooked_new_depth_state));

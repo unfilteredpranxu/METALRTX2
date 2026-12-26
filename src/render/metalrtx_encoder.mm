@@ -1,6 +1,9 @@
+#include "metalrtx/auto_logger.hpp"
 #include "metalrtx/metalrtx_encoder.hpp"
 #import <objc/runtime.h>
 #include <algorithm>
+#include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace metalrtx::game {
@@ -9,6 +12,64 @@ const char kFactsKey = 0;
 FrameDrawLedger& frame_draw_ledger() {
     static FrameDrawLedger instance;
     return instance;
+}
+
+namespace {
+std::mutex& live_cam_mutex() {
+    static std::mutex m;
+    return m;
+}
+metalrtx_iris::BedrockCameraObservation gLiveCam{};
+bool gHasLiveCam = false;
+} // namespace
+
+void reset_live_camera_frame() {
+    std::lock_guard<std::mutex> lock(live_cam_mutex());
+    gHasLiveCam = false;
+}
+
+bool get_live_camera(metalrtx_iris::BedrockCameraObservation& out_obs) {
+    std::lock_guard<std::mutex> lock(live_cam_mutex());
+    if (!gHasLiveCam) return false;
+    out_obs = gLiveCam;
+    return true;
+}
+
+static void extract_live_camera(const uint8_t* base, size_t len, MetalRTXFacts* facts) {
+    if (!base || !facts || !facts.hasLiveCameraLayout) return;
+    if (facts.uViewOffset < 0 || facts.uProjOffset < 0) return;
+    size_t vOff = static_cast<size_t>(facts.uViewOffset);
+    size_t pOff = static_cast<size_t>(facts.uProjOffset);
+    if (vOff + 64 > len || pOff + 64 > len) return;
+
+    metalrtx_iris::BedrockCameraObservation obs{};
+    std::memcpy(obs.model_view, base + vOff, 64);
+    std::memcpy(obs.projection, base + pOff, 64);
+    if (facts.fogColorOffset >= 0 && static_cast<size_t>(facts.fogColorOffset) + 16 <= len) {
+        float fc[4]{};
+        std::memcpy(fc, base + facts.fogColorOffset, 16);
+        obs.fog_rgb[0] = fc[0];
+        obs.fog_rgb[1] = fc[1];
+        obs.fog_rgb[2] = fc[2];
+    }
+    if (facts.fogControlOffset >= 0 && static_cast<size_t>(facts.fogControlOffset) + 16 <= len) {
+        float fctrl[4]{};
+        std::memcpy(fctrl, base + facts.fogControlOffset, 16);
+        obs.fog_start_norm = fctrl[0];
+        obs.fog_end_norm = fctrl[1];
+        obs.fog_far_blocks = (fctrl[2] > 1.0f) ? fctrl[2] : 192.0f;
+    }
+    if (facts.viewPosTimeOffset >= 0 && static_cast<size_t>(facts.viewPosTimeOffset) + 16 <= len) {
+        float vp[4]{};
+        std::memcpy(vp, base + facts.viewPosTimeOffset, 16);
+        obs.inv_translation_hint[0] = -vp[0];
+        obs.inv_translation_hint[1] = -vp[1];
+        obs.inv_translation_hint[2] = -vp[2];
+    }
+
+    std::lock_guard<std::mutex> lock(live_cam_mutex());
+    gLiveCam = obs;
+    gHasLiveCam = true;
 }
 
 } // namespace metalrtx::game
@@ -54,6 +115,7 @@ constexpr NSUInteger kMaxSamplerSlots = 16;
 
     std::array<id<MTLBuffer>, kMaxBufferSlots> _vertexBuffers;
     std::array<NSUInteger, kMaxBufferSlots> _vertexOffsets;
+    std::array<std::vector<uint8_t>, kMaxBufferSlots> _vertexInlineBytes;
     std::array<id<MTLTexture>, kMaxTextureSlots> _vertexTextures;
     std::array<id<MTLSamplerState>, kMaxSamplerSlots> _vertexSamplers;
 
@@ -203,6 +265,7 @@ constexpr NSUInteger kMaxSamplerSlots = 16;
     if (index < kMaxBufferSlots) {
         _vertexBuffers[index] = buffer;
         _vertexOffsets[index] = offset;
+        _vertexInlineBytes[index].clear();
     }
     [_realEncoder setVertexBuffer:buffer offset:offset atIndex:index];
 }
@@ -218,6 +281,7 @@ constexpr NSUInteger kMaxSamplerSlots = 16;
         if (idx < kMaxBufferSlots) {
             _vertexBuffers[idx] = buffers[i];
             _vertexOffsets[idx] = offsets[i];
+            _vertexInlineBytes[idx].clear();
         }
     }
     [_realEncoder setVertexBuffers:buffers offsets:offsets withRange:range];
@@ -227,6 +291,12 @@ constexpr NSUInteger kMaxSamplerSlots = 16;
     if (index < kMaxBufferSlots) {
         _vertexBuffers[index] = nil;
         _vertexOffsets[index] = 0;
+        if (bytes && length > 0 && length <= 4096) {
+            const uint8_t* ptr = static_cast<const uint8_t*>(bytes);
+            _vertexInlineBytes[index].assign(ptr, ptr + length);
+        } else {
+            _vertexInlineBytes[index].clear();
+        }
     }
     [_realEncoder setVertexBytes:bytes length:length atIndex:index];
 }
@@ -347,6 +417,26 @@ constexpr NSUInteger kMaxSamplerSlots = 16;
     }
 
     if (_currentFacts) {
+        if (_currentFacts.hasLiveCameraLayout &&
+            _currentFacts.mtlUniformSlot >= 0 &&
+            static_cast<NSUInteger>(_currentFacts.mtlUniformSlot) < kMaxBufferSlots) {
+            NSUInteger slot = static_cast<NSUInteger>(_currentFacts.mtlUniformSlot);
+            if (!_vertexInlineBytes[slot].empty()) {
+                metalrtx::game::extract_live_camera(
+                    _vertexInlineBytes[slot].data(),
+                    _vertexInlineBytes[slot].size(),
+                    _currentFacts);
+            } else {
+                id<MTLBuffer> ubuf = _vertexBuffers[slot];
+                NSUInteger uoff = _vertexOffsets[slot];
+                if (ubuf && ubuf.storageMode != MTLStorageModePrivate && uoff < ubuf.length) {
+                    const uint8_t* raw = static_cast<const uint8_t*>(ubuf.contents);
+                    if (raw) {
+                        metalrtx::game::extract_live_camera(raw + uoff, ubuf.length - uoff, _currentFacts);
+                    }
+                }
+            }
+        }
         auto bucket = metalrtx::game::classify_draw_bucket(
             _currentFacts.isTerrain == YES,
             _currentFacts.isWater == YES,

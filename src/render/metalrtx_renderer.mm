@@ -1,3 +1,4 @@
+#include "metalrtx/auto_logger.hpp"
 #include "metalrtx/metalrtx_renderer.hpp"
 #include "metalrtx/cache_key.hpp"
 #include "metalrtx/glsl_preprocessor.hpp"
@@ -588,6 +589,9 @@ id<MTLRenderPipelineState> MetalRenderer::pipeline_for(const std::string& cache_
     NSError* err = nil;
     id<MTLLibrary> lib = [device_ newLibraryWithSource:msl_source options:nil error:&err];
     if (!lib) {
+        std::string errStr = (err && err.localizedDescription && err.localizedDescription.UTF8String)
+            ? err.localizedDescription.UTF8String : "unknown";
+        autolog::log_line("MSL_ERR", cache_key + ": " + errStr);
 #ifdef METALRTX_ENABLE_LOGGING
         os_log_error(metalrtx::log(), "MSL compile failed (%{public}@): %{public}@", key, err);
 #endif
@@ -703,6 +707,7 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
                             spec->name + ".fsh",
                             pp, frag, err) && frag.used_spirv_cross) {
                         msl_source = metalrtx_iris::metal_share_samplers(frag.metal_msl_source, 16);
+                        autolog::log_line("IRIS_OK", spec->name + ".fsh -> " + std::to_string(msl_source.size()) + "B MSL");
                         if (!prog_dir.empty() && !msl_source.empty()) {
                             metalrtx_iris::CachedMetalProgram save_prog;
                             save_prog.key = disk_key;
@@ -710,6 +715,8 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
                             std::string serr;
                             metalrtx_iris::metal_save_program(prog_dir, save_prog, serr);
                         }
+                    } else {
+                        autolog::log_line("IRIS_ERR", spec->name + ".fsh: " + (err.empty() ? "no SPIRV-Cross output" : err));
                     }
                 } catch (...) {
                     msl_source.clear();
