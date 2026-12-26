@@ -230,22 +230,24 @@ void ensure_postprocess(id<MTLDevice> device, NSUInteger w, NSUInteger h, MTLPix
         id<MTLFunction> kHist   = [lib newFunctionWithName:@"metalrtx_histogram"];
         id<MTLFunction> kAdapt  = [lib newFunctionWithName:@"metalrtx_adapt"];
 
-        if (!ps.binaryArchive && @available(iOS 14.0, *)) {
-            NSArray<NSString*>* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-            if (caches.count > 0) {
-                NSString* dir = [caches.firstObject stringByAppendingPathComponent:@"MetalRTX"];
-                [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-                ps.archiveURL = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"pipeline_cache.metallib"]];
-                MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
-                NSError* aerr = nil;
-                if ([[NSFileManager defaultManager] fileExistsAtPath:ps.archiveURL.path]) {
-                    ad.url = ps.archiveURL;
-                    ps.binaryArchive = [device newBinaryArchiveWithDescriptor:ad error:&aerr];
-                }
-                if (!ps.binaryArchive) {
-                    ad.url = nil;
-                    aerr = nil;
-                    ps.binaryArchive = [device newBinaryArchiveWithDescriptor:ad error:&aerr];
+        if (@available(iOS 14.0, *)) {
+            if (!ps.binaryArchive) {
+                NSArray<NSString*>* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+                if (caches.count > 0) {
+                    NSString* dir = [caches.firstObject stringByAppendingPathComponent:@"MetalRTX"];
+                    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+                    ps.archiveURL = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"pipeline_cache.metallib"]];
+                    MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
+                    NSError* aerr = nil;
+                    if ([[NSFileManager defaultManager] fileExistsAtPath:ps.archiveURL.path]) {
+                        ad.url = ps.archiveURL;
+                        ps.binaryArchive = [device newBinaryArchiveWithDescriptor:ad error:&aerr];
+                    }
+                    if (!ps.binaryArchive) {
+                        ad.url = nil;
+                        aerr = nil;
+                        ps.binaryArchive = [device newBinaryArchiveWithDescriptor:ad error:&aerr];
+                    }
                 }
             }
         }
@@ -829,31 +831,6 @@ id<MTLRenderPipelineState> MetalRenderer::pipeline_for(const std::string& cache_
         }
     }
     pipeline_cache_[key] = pso;
-    return pso;
-}
-
-id<MTLComputePipelineState> MetalRenderer::compute_pipeline_for(const std::string& cache_key,
-                                                                NSString* comp_msl,
-                                                                NSString* comp_entry) {
-    if (!device_ || !comp_msl || !comp_entry) return nil;
-    NSString* key = [NSString stringWithUTF8String:cache_key.c_str()];
-    id<MTLComputePipelineState> cached = compute_cache_[key];
-    if (cached) return cached;
-
-    NSError* err = nil;
-    id<MTLLibrary> lib = [device_ newLibraryWithSource:comp_msl options:nil error:&err];
-    if (!lib) {
-        std::string es = (err && err.localizedDescription && err.localizedDescription.UTF8String)
-            ? err.localizedDescription.UTF8String : "comp compile error";
-        autolog::log_line("MSL_CERR", cache_key + ": " + es);
-        return nil;
-    }
-    id<MTLFunction> fn = [lib newFunctionWithName:comp_entry];
-    if (!fn) return nil;
-    err = nil;
-    id<MTLComputePipelineState> pso = [device_ newComputePipelineStateWithFunction:fn error:&err];
-    if (!pso) return nil;
-    compute_cache_[key] = pso;
     return pso;
 }
 
