@@ -4,12 +4,15 @@
 #include "metalrtx/debug_save.hpp"
 #include "metalrtx/draw_capture.hpp"
 #include "metalrtx/glsl_preprocessor.hpp"
+#include "metalrtx/iris_block_entity.hpp"
 #include "metalrtx/iris_gles.hpp"
 #include "metalrtx/iris_pipeline.hpp"
+#include "metalrtx/iris_program_exec.hpp"
 #include "metalrtx/iris_translate.hpp"
 #include "metalrtx/metal_translator.hpp"
 #include "metalrtx/pack_math.hpp"
 #include "metalrtx/pack_options_ui.hpp"
+#include "metalrtx/pbr_atlas.hpp"
 #include "metalrtx/rain_fix.hpp"
 #include "metalrtx/shader_options.hpp"
 #include "metalrtx/zip_reader.hpp"
@@ -571,6 +574,91 @@ void test_milestone4_translator_capture_options() {
     assert(model.consume_apply_request() == false);
 }
 
+void test_milestone5_pbr_mob_and_exec() {
+    // 1. Bedrock <-> Java texture aliases
+    assert(metalrtx_iris::bedrock_to_java_texture_name("lit_pumpkin") == "jack_o_lantern");
+    assert(metalrtx_iris::bedrock_to_java_texture_name("tallgrass") == "short_grass");
+    assert(metalrtx_iris::bedrock_to_java_texture_name("flowing_water") == "water_flow");
+    assert(metalrtx_iris::bedrock_to_java_texture_name("stone") == "stone");
+
+    // 2. .texture_set.json parser (no regex, no exceptions)
+    metalrtx_iris::BedrockTextureSet ts;
+    assert(metalrtx_iris::parse_bedrock_texture_set_json(
+        "{\"format_version\":\"1.16.100\",\"minecraft:texture_set\":{"
+        "\"color\":\"iron_block\",\"heightmap\":\"iron_block_h\","
+        "\"metalness_emissive_roughness\":\"iron_block_mer\"}}", ts));
+    assert(ts.color == "iron_block" && ts.heightmap == "iron_block_h" && ts.mer == "iron_block_mer");
+    assert(!metalrtx_iris::parse_bedrock_texture_set_json("", ts));
+
+    // 3. LabPBR 1.3 _n/_s encoding & heightmap-to-normal baking
+    auto px = metalrtx_iris::encode_labpbr_pixel(128, 128, 240, 200, 255, 255, 55);
+    assert(px.s[0] == 200 && px.s[1] == 230 && px.s[3] == 254); // smoothness, conductor, emissive<=254
+    uint8_t height[16];
+    uint8_t mer[64];
+    for (int i = 0; i < 16; ++i) {
+        height[i] = static_cast<uint8_t>((i % 4) * 60);
+        mer[i * 4 + 0] = 200; // metal
+        mer[i * 4 + 1] = 0;   // emissive
+        mer[i * 4 + 2] = 64;  // rough
+        mer[i * 4 + 3] = 255;
+    }
+    metalrtx_iris::PbrAtlasImage baked;
+    assert(metalrtx_iris::bake_labpbr_tile(4, 4, mer, height, nullptr, baked));
+    assert(baked.normal_rgba.size() == 64 && baked.specular_rgba.size() == 64);
+    assert(!metalrtx_iris::bake_labpbr_tile(4096, 4096, nullptr, nullptr, nullptr, baked)); // cap enforced
+
+    // 4. Perceptual tile signature hash
+    uint8_t tile_a[64], tile_b[64];
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            uint8_t v = (x < 2) ? 20 : 230;
+            size_t i = static_cast<size_t>(y * 4 + x) * 4;
+            tile_a[i] = tile_a[i+1] = tile_a[i+2] = v; tile_a[i+3] = 255;
+            tile_b[i] = tile_b[i+1] = tile_b[i+2] = static_cast<uint8_t>(255 - v); tile_b[i+3] = 255;
+        }
+    }
+    uint64_t ha = metalrtx_iris::compute_tile_signature(tile_a, 4, 4);
+    uint64_t hb = metalrtx_iris::compute_tile_signature(tile_b, 4, 4);
+    assert(metalrtx_iris::tile_signature_distance(ha, ha) == 0);
+    assert(metalrtx_iris::tile_signature_distance(ha, hb) == 64);
+
+    // 5. Quad expansion, vertex bounds validation & mob/banner MSL wrapper
+    std::vector<uint32_t> qidx;
+    assert(metalrtx::game::expand_quad_indices(2, qidx));
+    assert(qidx.size() == 12 && qidx[5] == 3 && qidx[6] == 4);
+    assert(!metalrtx::game::expand_quad_indices(2000000u, qidx)); // cap enforced
+
+    metalrtx::game::BedrockVertexLayoutCheck vc{};
+    vc.buffer_size = 128; vc.stride = 32; vc.vertex_count = 4; vc.has_uv = true; vc.uv_offset = 12;
+    assert(metalrtx::game::validate_vertex_layout(vc));
+    vc.vertex_count = 5; // 160 > 128
+    assert(!metalrtx::game::validate_vertex_layout(vc));
+
+    metalrtx::game::MobWrapperSpec ms{};
+    ms.is_banner = true; ms.has_glint = true; ms.has_overlay = true; ms.banner_layers = 4;
+    std::string mob_msl = metalrtx::game::build_mob_wrapper_msl(ms);
+    assert(mob_msl.find("s_MatTexture1") != std::string::npos);
+    assert(mob_msl.find("float4 colors[4]") != std::string::npos);
+    assert(mob_msl.find("overlayColor") != std::string::npos);
+
+    // 6. Program binding validator & GL format mapping
+    metalrtx_gl::ProgramBindingRequirements req{};
+    assert(!metalrtx_gl::validate_program_bindings(req).ok);
+    req.has_program = true;
+    req.required_vertex_attrs_mask = 0x3;
+    req.bound_vertex_attrs_mask = 0x1;
+    assert(metalrtx_gl::validate_program_bindings(req).message == "no vertex buffer for attribute 1");
+    req.bound_vertex_attrs_mask = 0x3;
+    req.required_ubo_mask = 0x1;
+    assert(metalrtx_gl::validate_program_bindings(req).message == "no buffer at uniform block 0");
+    req.bound_ubo_mask = 0x1;
+    assert(metalrtx_gl::validate_program_bindings(req).ok);
+
+    bool fmt_ok = false;
+    assert(metalrtx_gl::iris_gl_format_to_colortex(0x881Au, &fmt_ok) == metalrtx_iris::ColortexFormat::RGBA16F && fmt_ok);
+    assert(metalrtx_gl::iris_gl_format_to_colortex(0x8C3Au, &fmt_ok) == metalrtx_iris::ColortexFormat::R11G11B10F && fmt_ok);
+}
+
 } // namespace
 
 int main() {
@@ -585,6 +673,7 @@ int main() {
     test_rain_fix_and_atlas_classifier();
     test_bedrock_frame_and_zero_regex();
     test_milestone4_translator_capture_options();
-    std::printf("All MetalRTX Milestone 4 tests PASSED.\n");
+    test_milestone5_pbr_mob_and_exec();
+    std::printf("All MetalRTX Milestone 5 tests PASSED.\n");
     return 0;
 }

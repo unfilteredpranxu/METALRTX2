@@ -26,6 +26,9 @@ add_library(metalrtx_core STATIC
     src/iris/metal_translator.cpp
     src/iris/draw_capture.cpp
     src/iris/pack_options_ui.cpp
+    src/iris/pbr_atlas.cpp
+    src/iris/iris_block_entity.cpp
+    src/iris/iris_program_exec.cpp
     src/iris/iris_pipeline.cpp
     src/iris/iris_translate.cpp
     src/iris/iris_gles.cpp
