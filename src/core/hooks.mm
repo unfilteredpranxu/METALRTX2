@@ -1,0 +1,240 @@
+#include "metalrtx/hooks.hpp"
+#include "metalrtx/metalrtx_encoder.hpp"
+#include "metalrtx/metalrtx_renderer.hpp"
+#include "metalrtx/modules.hpp"
+#include "metalrtx/pack_math.hpp"
+#import <os/log.h>
+
+namespace metalrtx {
+
+void Hooks::add(Class cls, SEL sel, IMP replacement) {
+    if (!cls || !sel || !replacement) return;
+    std::lock_guard<std::mutex> guard(mutex_);
+    for (const auto& entry : entries_) {
+        if (entry.first == cls) return;
+    }
+    Method method = class_getInstanceMethod(cls, sel);
+    if (!method) return;
+    IMP original = method_getImplementation(method);
+    entries_.emplace_back(cls, original);
+
+    const char* encoding = method_getTypeEncoding(method);
+    if (!class_addMethod(cls, sel, replacement, encoding)) {
+        method_setImplementation(method, replacement);
+    }
+}
+
+IMP Hooks::original_for_class(Class cls) const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    for (const auto& entry : entries_) {
+        if (entry.first == cls) return entry.second;
+    }
+    return nullptr;
+}
+
+IMP Hooks::original_for(id obj) const {
+    if (!obj) return nullptr;
+    return original_for_class(object_getClass(obj));
+}
+
+namespace {
+
+thread_local bool tInsideMetalRTX = false;
+
+struct HookState {
+    Hooks nextDrawable;
+    Hooks commit;
+    Hooks presentDrawable;
+    Hooks presentDrawableAtTime;
+    Hooks presentDrawableAfterMin;
+    Hooks drawablePresent;
+    Hooks drawablePresentAtTime;
+    Hooks drawablePresentAfterMin;
+    Hooks renderCommandEncoder;
+    Hooks newPipelineState;
+    Hooks newDepthStencilState;
+    Hooks newTexture;
+};
+
+HookState& state() {
+    static HookState instance;
+    return instance;
+}
+
+id hooked_render_command_encoder(id self, SEL _cmd, MTLRenderPassDescriptor* desc) {
+    using Fn = id (*)(id, SEL, MTLRenderPassDescriptor*);
+    auto orig = reinterpret_cast<Fn>(state().renderCommandEncoder.original_for(self));
+    if (!orig) return nil;
+
+    if (tInsideMetalRTX || !is_renderer_enabled() || !desc) {
+        return orig(self, _cmd, desc);
+    }
+
+    // Preserve depth buffer so post-process / deferred passes can sample scene depth.
+    MTLRenderPassDescriptor* copy = [desc copy];
+    if (copy.depthAttachment.texture && copy.depthAttachment.storeAction == MTLStoreActionDontCare) {
+        copy.depthAttachment.storeAction = MTLStoreActionStore;
+    }
+
+    id<MTLRenderCommandEncoder> realEncoder = orig(self, _cmd, copy);
+    if (!realEncoder) return nil;
+    return [[MetalRTXEncoder alloc] initOn:self with:copy real:realEncoder];
+}
+
+id hooked_new_pipeline_state(id self, SEL _cmd, MTLRenderPipelineDescriptor* desc, NSError** error) {
+    using Fn = id (*)(id, SEL, MTLRenderPipelineDescriptor*, NSError**);
+    auto orig = reinterpret_cast<Fn>(state().newPipelineState.original_for(self));
+    return orig ? orig(self, _cmd, desc, error) : nil;
+}
+
+id hooked_new_depth_state(id self, SEL _cmd, MTLDepthStencilDescriptor* desc) {
+    using Fn = id (*)(id, SEL, MTLDepthStencilDescriptor*);
+    auto orig = reinterpret_cast<Fn>(state().newDepthStencilState.original_for(self));
+    return orig ? orig(self, _cmd, desc) : nil;
+}
+
+id hooked_new_texture(id self, SEL _cmd, MTLTextureDescriptor* desc) {
+    using Fn = id (*)(id, SEL, MTLTextureDescriptor*);
+    auto orig = reinterpret_cast<Fn>(state().newTexture.original_for(self));
+    return orig ? orig(self, _cmd, desc) : nil;
+}
+
+id hooked_next_drawable(CAMetalLayer* self, SEL _cmd) {
+    using Fn = id (*)(id, SEL);
+    auto orig = reinterpret_cast<Fn>(state().nextDrawable.original_for(self));
+    id drawable = orig ? orig(self, _cmd) : nil;
+    if (drawable) {
+        hook_classes(self.device, drawable);
+    }
+    return drawable;
+}
+
+void hooked_commit(id self, SEL _cmd) {
+    using Fn = void (*)(id, SEL);
+    auto orig = reinterpret_cast<Fn>(state().commit.original_for(self));
+    if (orig) orig(self, _cmd);
+}
+
+void hooked_present_drawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
+    using Fn = void (*)(id, SEL, id<MTLDrawable>);
+    if (is_renderer_enabled() && [drawable conformsToProtocol:@protocol(CAMetalDrawable)]) {
+        id<CAMetalDrawable> metalDrawable = static_cast<id<CAMetalDrawable>>(drawable);
+        if (!tInsideMetalRTX && [self conformsToProtocol:@protocol(MTLCommandBuffer)]) {
+            tInsideMetalRTX = true;
+            metalrtx_iris::FrameInputs inputs{};
+            metalrtx_windows::mat4_identity(inputs.model_view);
+            metalrtx_windows::mat4_identity(inputs.projection);
+            metalrtx_windows::mat4_identity(inputs.shadow_model_view);
+            metalrtx_windows::mat4_identity(inputs.shadow_projection);
+            renderer::MetalRenderer::shared().execute_frame_passes(
+                static_cast<id<MTLCommandBuffer>>(self), metalDrawable.texture, inputs);
+            tInsideMetalRTX = false;
+        }
+    }
+    auto orig = reinterpret_cast<Fn>(state().presentDrawable.original_for(self));
+    if (orig) orig(self, _cmd, drawable);
+}
+
+void hooked_present_drawable_at(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval time) {
+    using Fn = void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval);
+    auto orig = reinterpret_cast<Fn>(state().presentDrawableAtTime.original_for(self));
+    if (orig) orig(self, _cmd, drawable, time);
+}
+
+void hooked_present_drawable_after(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval duration) {
+    using Fn = void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval);
+    auto orig = reinterpret_cast<Fn>(state().presentDrawableAfterMin.original_for(self));
+    if (orig) orig(self, _cmd, drawable, duration);
+}
+
+void hooked_present(id self, SEL _cmd) {
+    using Fn = void (*)(id, SEL);
+    auto orig = reinterpret_cast<Fn>(state().drawablePresent.original_for(self));
+    if (orig) orig(self, _cmd);
+}
+
+void hooked_present_at(id self, SEL _cmd, CFTimeInterval time) {
+    using Fn = void (*)(id, SEL, CFTimeInterval);
+    auto orig = reinterpret_cast<Fn>(state().drawablePresentAtTime.original_for(self));
+    if (orig) orig(self, _cmd, time);
+}
+
+void hooked_present_after(id self, SEL _cmd, CFTimeInterval duration) {
+    using Fn = void (*)(id, SEL, CFTimeInterval);
+    auto orig = reinterpret_cast<Fn>(state().drawablePresentAfterMin.original_for(self));
+    if (orig) orig(self, _cmd, duration);
+}
+
+} // namespace
+
+void game_draws_hook(id<MTLDevice> device, Class commandBufferClass) {
+    if (!device || !commandBufferClass) return;
+    renderer::MetalRenderer::shared().set_device(device);
+
+    Class devClass = object_getClass(device);
+    auto& s = state();
+    s.newPipelineState.add(devClass,
+                           @selector(newRenderPipelineStateWithDescriptor:error:),
+                           reinterpret_cast<IMP>(hooked_new_pipeline_state));
+    s.newDepthStencilState.add(devClass,
+                               @selector(newDepthStencilStateWithDescriptor:),
+                               reinterpret_cast<IMP>(hooked_new_depth_state));
+    s.newTexture.add(devClass,
+                     @selector(newTextureWithDescriptor:),
+                     reinterpret_cast<IMP>(hooked_new_texture));
+    s.renderCommandEncoder.add(commandBufferClass,
+                               @selector(renderCommandEncoderWithDescriptor:),
+                               reinterpret_cast<IMP>(hooked_render_command_encoder));
+}
+
+void hook_classes(id<MTLDevice> device, id<CAMetalDrawable> drawable) {
+    static std::mutex hookMutex;
+    static id<MTLDevice> hookedDevice = nil;
+    static Class hookedDrawableClass = nil;
+
+    std::lock_guard<std::mutex> guard(hookMutex);
+
+    if (device && device != hookedDevice) {
+        hookedDevice = device;
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        Class cmdClass = object_getClass(cmd);
+        if (cmdClass) {
+#ifdef METALRTX_ENABLE_LOGGING
+            os_log_info(metalrtx::log(), "command buffers are %{public}s", class_getName(cmdClass));
+#endif
+            auto& s = state();
+            s.commit.add(cmdClass, @selector(commit), reinterpret_cast<IMP>(hooked_commit));
+            s.presentDrawable.add(cmdClass, @selector(presentDrawable:), reinterpret_cast<IMP>(hooked_present_drawable));
+            s.presentDrawableAtTime.add(cmdClass, @selector(presentDrawable:atTime:), reinterpret_cast<IMP>(hooked_present_drawable_at));
+            s.presentDrawableAfterMin.add(cmdClass, @selector(presentDrawable:afterMinimumDuration:), reinterpret_cast<IMP>(hooked_present_drawable_after));
+            game_draws_hook(device, cmdClass);
+        }
+    }
+
+    if (drawable) {
+        Class drawableClass = object_getClass(drawable);
+        if (drawableClass && drawableClass != hookedDrawableClass) {
+            hookedDrawableClass = drawableClass;
+#ifdef METALRTX_ENABLE_LOGGING
+            os_log_info(metalrtx::log(), "drawables are %{public}s", class_getName(drawableClass));
+#endif
+            auto& s = state();
+            s.drawablePresent.add(drawableClass, @selector(present), reinterpret_cast<IMP>(hooked_present));
+            s.drawablePresentAtTime.add(drawableClass, @selector(presentAtTime:), reinterpret_cast<IMP>(hooked_present_at));
+            s.drawablePresentAfterMin.add(drawableClass, @selector(presentAfterMinimumDuration:), reinterpret_cast<IMP>(hooked_present_after));
+        }
+    }
+}
+
+void frame_hooks_install() {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (device) {
+        hook_classes(device, nil);
+    }
+    state().nextDrawable.add([CAMetalLayer class],
+                             @selector(nextDrawable),
+                             reinterpret_cast<IMP>(hooked_next_drawable));
+}
+
+} // namespace metalrtx

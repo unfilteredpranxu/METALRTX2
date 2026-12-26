@@ -1,0 +1,14 @@
+build/
+cmake-build-*/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+.DS_Store
+*.dylib
+*.o
+*.a
+*.dSYM/
+*.log
+__pycache__/
+.vscode/
+.idea/

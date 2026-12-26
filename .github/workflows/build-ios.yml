@@ -1,0 +1,79 @@
+name: Build & Test MetalRTX
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      fetch_upstream_shaders:
+        description: "Fetch and link upstream glslang, SPIRV-Cross, and stb_image"
+        required: false
+        default: "false"
+        type: choice
+        options: [ "false", "true" ]
+
+jobs:
+  test-core:
+    name: Core C++ Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install zlib dev headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zlib1g-dev
+
+      - name: Configure CMake
+        run: cmake -B build-linux -DCMAKE_BUILD_TYPE=Release -DMETALRTX_BUILD_TESTS=ON
+
+      - name: Build & Run Unit Tests
+        run: |
+          cmake --build build-linux --config Release
+          ctest --test-dir build-linux --output-on-failure
+
+      - name: Verify pure MetalRTX naming
+        run: |
+          hits=$(python3 -c "import os,re; p=re.compile('ma'+'gic',re.I); print(sum(1 for d in ['src','include','docs','third_party','tests'] for r,_,fs in os.walk(d) for f in fs if p.search(open(os.path.join(r,f),'r',errors='ignore').read())))")
+          echo "Legacy name hits: $hits"
+          test "$hits" -eq 0
+
+  build-ios:
+    name: Build iOS ARM64 MetalRTX.dylib (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode & print version
+        run: xcodebuild -version
+
+      - name: Configure iOS ARM64 CMake (Xcode)
+        run: |
+          FETCH_OPT="${{ github.event.inputs.fetch_upstream_shaders || 'false' }}"
+          cmake -B build-ios -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DMETALRTX_BUILD_TESTS=OFF \
+            -DMETALRTX_ENABLE_UI=ON \
+            -DMETALRTX_ENABLE_LOGGING=ON \
+            -DMETALRTX_FETCH_UPSTREAM_SHADERS="$( [ "$FETCH_OPT" = "true" ] && echo ON || echo OFF )"
+
+      - name: Build Release MetalRTX.dylib
+        run: cmake --build build-ios --config Release -- -sdk iphoneos CODE_SIGNING_ALLOWED=NO -jobs "$(sysctl -n hw.ncpu)"
+
+      - name: Ad-hoc Sign & Inspect Mach-O
+        run: |
+          DYLIB="$(find build-ios -name '*MetalRTX*.dylib' -type f | head -n 1)"
+          test -n "$DYLIB"
+          codesign -f -s - "$DYLIB"
+          file "$DYLIB"
+          otool -L "$DYLIB"
+          mkdir -p dist
+          cp "$DYLIB" dist/MetalRTX.dylib
+
+      - name: Upload MetalRTX.dylib Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MetalRTX-ios-arm64
+          path: dist/MetalRTX.dylib
