@@ -1,4 +1,5 @@
 #include "metalrtx/atlas_classifier.hpp"
+#include "metalrtx/bedrock_frame.hpp"
 #include "metalrtx/cache_key.hpp"
 #include "metalrtx/debug_save.hpp"
 #include "metalrtx/glsl_preprocessor.hpp"
@@ -378,6 +379,97 @@ void test_rain_fix_and_atlas_classifier() {
     assert((si.flags & metalrtx_iris::AtlasFlagSnowy) != 0);
 }
 
+void test_bedrock_frame_and_zero_regex() {
+    metalrtx_iris::BedrockFrameTracker tracker;
+    metalrtx_iris::BedrockCameraObservation obs{};
+    metalrtx_windows::mat4_identity(obs.model_view);
+    metalrtx_windows::mat4_identity(obs.projection);
+    obs.projection[10] = -1.0f;
+    obs.projection[14] = -0.05f;
+    obs.inv_translation_hint[0] = -15.5f;
+    obs.inv_translation_hint[1] = -64.0f;
+    obs.inv_translation_hint[2] = -2.0f;
+    obs.fog_far_blocks = 192.0f;
+    obs.fog_start_norm = 0.7f;
+    obs.fog_end_norm = 1.0f;
+    obs.fog_rgb[0] = 0.7f; obs.fog_rgb[1] = 0.8f; obs.fog_rgb[2] = 1.0f;
+
+    metalrtx_iris::FrameInputs fi{};
+    const auto& st0 = tracker.update(obs, fi);
+    assert(st0.dimension == metalrtx_iris::BedrockDimension::Overworld);
+    assert(!st0.underwater);
+    assert(approx(st0.wrapped_chunk_pos[0], 15.5f));
+
+    // Step across chunk boundary 15.5 -> 0.5 (+1.0 block wrap!)
+    obs.inv_translation_hint[0] = -0.5f;
+    const auto& st1 = tracker.update(obs, fi);
+    assert(approx(st1.unwrapped_camera_pos[0], 16.5f));
+
+    // Underwater fog heuristic (blue tint, tight near/far)
+    obs.fog_start_norm = 0.005f;
+    obs.fog_end_norm = 0.12f;
+    obs.fog_rgb[0] = 0.1f; obs.fog_rgb[1] = 0.35f; obs.fog_rgb[2] = 0.75f;
+    const auto& st_uw = tracker.update(obs, fi);
+    assert(st_uw.underwater);
+
+    // Nether fog heuristic (start ~10, end ~96) debounced over 7 frames
+    obs.fog_far_blocks = 100.0f;
+    obs.fog_start_norm = 0.10f; // 10 blocks
+    obs.fog_end_norm = 0.96f;   // 96 blocks
+    obs.fog_rgb[0] = 0.35f; obs.fog_rgb[1] = 0.08f; obs.fog_rgb[2] = 0.05f;
+    for (int i = 0; i < 6; ++i) {
+        assert(tracker.update(obs, fi).dimension == metalrtx_iris::BedrockDimension::Overworld);
+    }
+    assert(tracker.update(obs, fi).dimension == metalrtx_iris::BedrockDimension::Nether);
+
+    // End sky immediately transitions & holds for 30 frames
+    obs.end_sky_drawn = true;
+    assert(tracker.update(obs, fi).dimension == metalrtx_iris::BedrockDimension::End);
+    obs.end_sky_drawn = false;
+    for (int i = 0; i < 29; ++i) {
+        assert(tracker.update(obs, fi).dimension == metalrtx_iris::BedrockDimension::End);
+    }
+    assert(tracker.update(obs, fi).dimension != metalrtx_iris::BedrockDimension::End);
+
+    // Exact Bedrock RenderDragon uniform/sampler table
+    assert((metalrtx_iris::classify_bedrock_symbol("s_WeatherTexture") & metalrtx_iris::BedrockFlagWeather) != 0);
+    assert((metalrtx_iris::classify_bedrock_symbol("Bones") & metalrtx_iris::BedrockFlagSkinned) != 0);
+    assert((metalrtx_iris::classify_bedrock_symbol("BannerColors") & metalrtx_iris::BedrockFlagBanner) != 0);
+    assert((metalrtx_iris::classify_bedrock_symbol("CloudColor") & metalrtx_iris::BedrockFlagCloud) != 0);
+    assert(metalrtx_iris::is_bedrock_primary_sampler("s_MatTexture"));
+    assert(!metalrtx_iris::is_bedrock_primary_sampler("Bones"));
+
+    // Zero-regex normalizer identifier boundary check (must NOT corrupt gl_ColorFactor!)
+    std::string vs = "#version 120\nattribute vec4 mc_Entity;\nvarying vec2 uv;\n"
+                     "void main() { vec4 gl_ColorFactor = vec4(1.0); gl_Position = ftransform(); uv = gl_MultiTexCoord0.xy; }\n";
+    std::string out_vs = metalrtx_iris::normalize_glsl_to_320es(vs, metalrtx_iris::ShaderStage::Vertex);
+    assert(out_vs.find("#version 320 es") != std::string::npos);
+    assert(out_vs.find("gl_ColorFactor") != std::string::npos);
+    assert(out_vs.find("(ml_MVP * ml_vertex)") != std::string::npos);
+    assert(out_vs.find("layout(location = 5) in vec4 mc_Entity;") != std::string::npos);
+    assert(out_vs.find("attribute vec4 mc_Entity;") == std::string::npos);
+    assert(out_vs.find("out vec2 uv;") != std::string::npos);
+
+    // Zero-regex fragment directives & uniform scanner
+    std::string fs = "#version 120\n/* RENDERTARGETS:0,2,4 */\nconst int shadowMapResolution = 1024;\n"
+                     "const bool colortex2MipmapEnabled = true;\nuniform sampler2D colortex0;\n"
+                     "uniform float u_exposure;\nvoid main() { gl_FragData[0] = texture2D(colortex0, vec2(0.5)); }\n";
+    auto sd = metalrtx_iris::parse_stage_directives(fs);
+    assert(sd.has_draw_buffers && sd.draw_buffers.size() == 3 && sd.draw_buffers[1] == 2);
+    metalrtx_iris::PackDirectives pd;
+    metalrtx_iris::parse_pack_const_directives(fs, pd);
+    assert(pd.shadow_map_resolution == 1024);
+    assert(pd.colortex_mipmap[2] == true);
+    metalrtx_iris::GlslPreprocessor pp;
+    metalrtx_iris::TranslatedShader ts;
+    std::string err;
+    assert(metalrtx_iris::translate_iris_shader(fs, metalrtx_iris::ShaderStage::Fragment, "test.fsh", pp, ts, err));
+    assert(ts.samplers.size() == 1 && ts.samplers[0] == "colortex0");
+    assert(ts.uniforms.size() == 1 && ts.uniforms[0] == "u_exposure");
+    assert(ts.glsl_es_source.find("ml_frag_data_0") != std::string::npos);
+    assert(ts.glsl_es_source.find("texture(colortex0") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -390,6 +482,7 @@ int main() {
     test_zip_pack_loader();
     test_directives_uniforms_and_legacy_glsl();
     test_rain_fix_and_atlas_classifier();
-    std::printf("All MetalRTX Milestone 2 tests PASSED.\n");
+    test_bedrock_frame_and_zero_regex();
+    std::printf("All MetalRTX Milestone 3 tests PASSED.\n");
     return 0;
 }

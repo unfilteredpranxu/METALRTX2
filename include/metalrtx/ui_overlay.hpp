@@ -54,6 +54,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface MetalRTXSlider : UIControl
 - (instancetype)initWithSteps:(NSInteger)steps step:(NSInteger)step;
+- (void)setChangeHandler:(void (^)(NSInteger step))handler;
 @end
 
 @interface MetalRTXRadio : UIControl

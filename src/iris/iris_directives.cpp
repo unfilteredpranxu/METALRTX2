@@ -2,9 +2,106 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
-#include <regex>
 
 namespace metalrtx_iris {
+
+namespace {
+
+bool is_ident_start(unsigned char c) {
+    return std::isalpha(c) || c == '_';
+}
+
+bool is_ident_char(unsigned char c) {
+    return std::isalnum(c) || c == '_';
+}
+
+size_t skip_ws(const std::string& s, size_t i) {
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    return i;
+}
+
+bool find_comment_directive(const std::string& src, const char* key, std::string& out_payload) {
+    const size_t key_len = std::char_traits<char>::length(key);
+    size_t pos = 0;
+    while ((pos = src.find("/*", pos)) != std::string::npos) {
+        size_t i = skip_ws(src, pos + 2);
+        if (i + key_len <= src.size() && src.compare(i, key_len, key) == 0) {
+            i = skip_ws(src, i + key_len);
+            if (i < src.size() && src[i] == ':') {
+                size_t start = skip_ws(src, i + 1);
+                size_t end = src.find("*/", start);
+                if (end != std::string::npos) {
+                    out_payload = src.substr(start, end - start);
+                    return true;
+                }
+            }
+        }
+        pos += 2;
+    }
+    return false;
+}
+
+// Parses "const <type> <name> = <value>;" with zero std::regex overhead.
+bool parse_const_stmt(const std::string& src,
+                      size_t& cursor,
+                      std::string& out_type,
+                      std::string& out_name,
+                      std::string& out_val) {
+    while (cursor < src.size()) {
+        size_t pos = src.find("const", cursor);
+        if (pos == std::string::npos) {
+            cursor = src.size();
+            return false;
+        }
+        if (pos > 0 && is_ident_char(static_cast<unsigned char>(src[pos - 1]))) {
+            cursor = pos + 5;
+            continue;
+        }
+        size_t i = pos + 5;
+        if (i >= src.size() || !std::isspace(static_cast<unsigned char>(src[i]))) {
+            cursor = i;
+            continue;
+        }
+        i = skip_ws(src, i);
+        size_t t0 = i;
+        while (i < src.size() && is_ident_char(static_cast<unsigned char>(src[i]))) ++i;
+        std::string type = src.substr(t0, i - t0);
+        if (type != "int" && type != "float" && type != "bool") {
+            cursor = i;
+            continue;
+        }
+        i = skip_ws(src, i);
+        if (i >= src.size() || !is_ident_start(static_cast<unsigned char>(src[i]))) {
+            cursor = i;
+            continue;
+        }
+        size_t n0 = i;
+        while (i < src.size() && is_ident_char(static_cast<unsigned char>(src[i]))) ++i;
+        std::string name = src.substr(n0, i - n0);
+        i = skip_ws(src, i);
+        if (i >= src.size() || src[i] != '=') {
+            cursor = i;
+            continue;
+        }
+        i = skip_ws(src, i + 1);
+        size_t v0 = i;
+        while (i < src.size() && src[i] != ';' && !std::isspace(static_cast<unsigned char>(src[i]))) ++i;
+        std::string val = src.substr(v0, i - v0);
+        i = skip_ws(src, i);
+        if (i >= src.size() || src[i] != ';' || val.empty()) {
+            cursor = i;
+            continue;
+        }
+        cursor = i + 1;
+        out_type = std::move(type);
+        out_name = std::move(name);
+        out_val = std::move(val);
+        return true;
+    }
+    return false;
+}
+
+} // namespace
 
 PackDirectives::PackDirectives() {
     colortex_formats.fill(ColortexFormat::RGBA8);
@@ -34,39 +131,38 @@ ColortexFormat parse_colortex_format(const std::string& token, bool* recognized)
 
 StageDirectives parse_stage_directives(const std::string& source) {
     StageDirectives d;
+    std::string payload;
 
     // /* RENDERTARGETS:0,1,2,4 */ takes precedence when present.
-    std::regex rt_re(R"(/\*\s*RENDERTARGETS\s*:\s*([0-9,\s]+)\*/)");
-    std::smatch m;
-    if (std::regex_search(source, m, rt_re)) {
+    if (find_comment_directive(source, "RENDERTARGETS", payload)) {
         d.has_draw_buffers = true;
-        std::string list = m[1].str();
         size_t i = 0;
-        while (i < list.size()) {
-            while (i < list.size() && (list[i] == ',' || std::isspace(static_cast<unsigned char>(list[i])))) ++i;
+        while (i < payload.size()) {
+            while (i < payload.size() && (payload[i] == ',' || std::isspace(static_cast<unsigned char>(payload[i])))) ++i;
             size_t start = i;
-            while (i < list.size() && std::isdigit(static_cast<unsigned char>(list[i]))) ++i;
+            while (i < payload.size() && std::isdigit(static_cast<unsigned char>(payload[i]))) ++i;
             if (i > start) {
-                int idx = std::atoi(list.substr(start, i - start).c_str());
+                int idx = std::atoi(payload.substr(start, i - start).c_str());
                 if (idx >= 0 && idx < 16) d.draw_buffers.push_back(idx);
+            } else if (i < payload.size()) {
+                return StageDirectives{}; // invalid character in RENDERTARGETS list
             }
         }
         return d;
     }
 
     // /* DRAWBUFFERS:0123 */
-    std::regex db_re(R"(/\*\s*DRAWBUFFERS\s*:\s*([0-9A-Fa-f]+)\s*\*/)");
-    if (std::regex_search(source, m, db_re)) {
+    if (find_comment_directive(source, "DRAWBUFFERS", payload)) {
         d.has_draw_buffers = true;
-        std::string digits = m[1].str();
-        for (char c : digits) {
+        for (char c : payload) {
             if (c >= '0' && c <= '9') {
-                int idx = c - '0';
-                d.draw_buffers.push_back(idx);
+                d.draw_buffers.push_back(c - '0');
             } else if (c >= 'a' && c <= 'f') {
                 d.draw_buffers.push_back(10 + (c - 'a'));
             } else if (c >= 'A' && c <= 'F') {
                 d.draw_buffers.push_back(10 + (c - 'A'));
+            } else if (!std::isspace(static_cast<unsigned char>(c))) {
+                return StageDirectives{};
             }
         }
     }
@@ -74,58 +170,46 @@ StageDirectives parse_stage_directives(const std::string& source) {
 }
 
 void parse_pack_const_directives(const std::string& source, PackDirectives& out) {
-    std::smatch m;
-
-    // const int NAME = VALUE;
-    std::regex int_re(R"(\bconst\s+int\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z0-9_+-]+)\s*;)");
-    for (auto it = std::sregex_iterator(source.begin(), source.end(), int_re);
-         it != std::sregex_iterator(); ++it) {
-        std::string name = (*it)[1].str();
-        std::string val = (*it)[2].str();
-        if (name == "shadowMapResolution") {
-            int r = std::atoi(val.c_str());
-            if (r >= 64 && r <= 8192) out.shadow_map_resolution = r;
-        } else if (name == "noiseTextureResolution") {
-            int r = std::atoi(val.c_str());
-            if (r >= 16 && r <= 2048) out.noise_texture_resolution = r;
-        } else if (name.compare(0, 8, "colortex") == 0 && name.size() > 14 &&
-                   name.compare(name.size() - 6, 6, "Format") == 0) {
-            std::string num_str = name.substr(8, name.size() - 14);
-            int idx = std::atoi(num_str.c_str());
-            bool ok = false;
-            ColortexFormat fmt = parse_colortex_format(val, &ok);
-            if (ok && idx >= 0 && idx < 16) out.colortex_formats[static_cast<size_t>(idx)] = fmt;
-        }
-    }
-
-    // const float NAME = VALUE;
-    std::regex flt_re(R"(\bconst\s+float\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([+-]?[0-9]*\.?[0-9]+)\s*;)");
-    for (auto it = std::sregex_iterator(source.begin(), source.end(), flt_re);
-         it != std::sregex_iterator(); ++it) {
-        std::string name = (*it)[1].str();
-        float v = std::strtof((*it)[2].str().c_str(), nullptr);
-        if (name == "shadowDistance") out.shadow_distance = v;
-        else if (name == "sunPathRotation") out.sun_path_rotation = v;
-        else if (name == "eyeBrightnessHalflife") out.eye_brightness_halflife = v;
-        else if (name == "centerDepthHalflife") out.center_depth_halflife = v;
-    }
-
-    // const bool NAME = true|false;
-    std::regex bool_re(R"(\bconst\s+bool\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(true|false)\s*;)");
-    for (auto it = std::sregex_iterator(source.begin(), source.end(), bool_re);
-         it != std::sregex_iterator(); ++it) {
-        std::string name = (*it)[1].str();
-        bool b = ((*it)[2].str() == "true");
-        if (name == "shadowHardwareFiltering") {
-            out.shadow_hardware_filtering = b;
-        } else if (name.compare(0, 8, "colortex") == 0) {
-            size_t pos = 8;
-            while (pos < name.size() && std::isdigit(static_cast<unsigned char>(name[pos]))) ++pos;
-            int idx = std::atoi(name.substr(8, pos - 8).c_str());
-            std::string suffix = name.substr(pos);
-            if (idx >= 0 && idx < 16) {
-                if (suffix == "Clear") out.colortex_clear[static_cast<size_t>(idx)] = b;
-                else if (suffix == "MipmapEnabled") out.colortex_mipmap[static_cast<size_t>(idx)] = b;
+    size_t cursor = 0;
+    std::string type, name, val;
+    while (parse_const_stmt(source, cursor, type, name, val)) {
+        if (type == "int") {
+            if (name == "shadowMapResolution") {
+                int r = std::atoi(val.c_str());
+                if (r >= 64 && r <= 8192) out.shadow_map_resolution = r;
+            } else if (name == "noiseTextureResolution") {
+                int r = std::atoi(val.c_str());
+                if (r >= 16 && r <= 2048) out.noise_texture_resolution = r;
+            } else if (name.compare(0, 8, "colortex") == 0 && name.size() > 14 &&
+                       name.compare(name.size() - 6, 6, "Format") == 0) {
+                std::string num_str = name.substr(8, name.size() - 14);
+                int idx = std::atoi(num_str.c_str());
+                bool ok = false;
+                ColortexFormat fmt = parse_colortex_format(val, &ok);
+                if (ok && idx >= 0 && idx < 16) out.colortex_formats[static_cast<size_t>(idx)] = fmt;
+            }
+        } else if (type == "float") {
+            char* end_ptr = nullptr;
+            float v = std::strtof(val.c_str(), &end_ptr);
+            if (end_ptr == val.c_str()) continue;
+            if (name == "shadowDistance") out.shadow_distance = v;
+            else if (name == "sunPathRotation") out.sun_path_rotation = v;
+            else if (name == "eyeBrightnessHalflife") out.eye_brightness_halflife = v;
+            else if (name == "centerDepthHalflife") out.center_depth_halflife = v;
+        } else if (type == "bool") {
+            if (val != "true" && val != "false") continue;
+            bool b = (val == "true");
+            if (name == "shadowHardwareFiltering") {
+                out.shadow_hardware_filtering = b;
+            } else if (name.compare(0, 8, "colortex") == 0) {
+                size_t pos = 8;
+                while (pos < name.size() && std::isdigit(static_cast<unsigned char>(name[pos]))) ++pos;
+                int idx = std::atoi(name.substr(8, pos - 8).c_str());
+                std::string suffix = name.substr(pos);
+                if (idx >= 0 && idx < 16) {
+                    if (suffix == "Clear") out.colortex_clear[static_cast<size_t>(idx)] = b;
+                    else if (suffix == "MipmapEnabled") out.colortex_mipmap[static_cast<size_t>(idx)] = b;
+                }
             }
         }
     }

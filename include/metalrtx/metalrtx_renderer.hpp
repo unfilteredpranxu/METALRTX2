@@ -2,6 +2,8 @@
 #import <Metal/Metal.h>
 #include "metalrtx/iris_gles.hpp"
 #include "metalrtx/iris_pipeline.hpp"
+#include <string>
+#include <unordered_map>
 
 namespace metalrtx::renderer {
 
@@ -53,6 +55,7 @@ private:
     NSUInteger frame_slot_ = 0;
 
     NSMutableDictionary<NSString*, id<MTLRenderPipelineState>>* pipeline_cache_ = nil;
+    std::unordered_map<std::string, std::string> translated_msl_cache_;
 };
 
 } // namespace metalrtx::renderer

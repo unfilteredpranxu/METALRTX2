@@ -1,6 +1,7 @@
 #include "metalrtx/iris_translate.hpp"
 #include <algorithm>
-#include <regex>
+#include <cctype>
+#include <cstdlib>
 #include <sstream>
 
 #ifdef METALRTX_HAS_UPSTREAM_SHADERS
@@ -14,19 +15,233 @@ namespace metalrtx_iris {
 
 namespace {
 
-std::vector<std::string> extract_matches(const std::string& src, const std::regex& re) {
-    std::vector<std::string> out;
-    auto begin = std::sregex_iterator(src.begin(), src.end(), re);
-    auto end = std::sregex_iterator();
-    for (auto it = begin; it != end; ++it) {
-        if (it->size() > 1) {
-            std::string name = (*it)[1].str();
-            if (std::find(out.begin(), out.end(), name) == out.end()) {
-                out.push_back(std::move(name));
-            }
+inline bool is_ident_char(unsigned char c) {
+    return std::isalnum(c) || c == '_';
+}
+
+inline size_t skip_ws(const std::string& s, size_t i) {
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    return i;
+}
+
+void push_unique(std::vector<std::string>& out, const std::string& name) {
+    if (!name.empty() && std::find(out.begin(), out.end(), name) == out.end()) {
+        out.push_back(name);
+    }
+}
+
+// Replaces standalone identifier tokens (respecting word boundaries).
+std::string replace_ident(const std::string& src, const char* from, const char* to) {
+    const size_t from_len = std::char_traits<char>::length(from);
+    size_t pos = src.find(from);
+    if (pos == std::string::npos) return src;
+
+    std::string out;
+    out.reserve(src.size() + 16);
+    size_t prev = 0;
+    while (pos != std::string::npos) {
+        bool left_ok = (pos == 0) || !is_ident_char(static_cast<unsigned char>(src[pos - 1]));
+        size_t after = pos + from_len;
+        bool right_ok = (after == src.size()) || !is_ident_char(static_cast<unsigned char>(src[after]));
+        if (left_ok && right_ok) {
+            out.append(src, prev, pos - prev);
+            out.append(to);
+            prev = after;
+            pos = src.find(from, after);
+        } else {
+            out.append(src, prev, pos + 1 - prev);
+            prev = pos + 1;
+            pos = src.find(from, prev);
         }
     }
+    out.append(src, prev, src.size() - prev);
     return out;
+}
+
+// Replaces "ident[index]" (with optional whitespace inside brackets).
+std::string replace_indexed_ident(const std::string& src,
+                                  const char* ident,
+                                  const char* out_prefix,
+                                  bool only_0_1) {
+    const size_t id_len = std::char_traits<char>::length(ident);
+    size_t pos = src.find(ident);
+    if (pos == std::string::npos) return src;
+
+    std::string out;
+    out.reserve(src.size() + 16);
+    size_t prev = 0;
+    while (pos != std::string::npos) {
+        bool left_ok = (pos == 0) || !is_ident_char(static_cast<unsigned char>(src[pos - 1]));
+        size_t i = skip_ws(src, pos + id_len);
+        if (left_ok && i < src.size() && src[i] == '[') {
+            i = skip_ws(src, i + 1);
+            size_t d0 = i;
+            while (i < src.size() && std::isdigit(static_cast<unsigned char>(src[i]))) ++i;
+            std::string num = src.substr(d0, i - d0);
+            i = skip_ws(src, i);
+            if (!num.empty() && i < src.size() && src[i] == ']' &&
+                (!only_0_1 || num == "0" || num == "1")) {
+                out.append(src, prev, pos - prev);
+                out.append(out_prefix);
+                out.append(num);
+                prev = i + 1;
+                pos = src.find(ident, prev);
+                continue;
+            }
+        }
+        out.append(src, prev, pos + 1 - prev);
+        prev = pos + 1;
+        pos = src.find(ident, prev);
+    }
+    out.append(src, prev, src.size() - prev);
+    return out;
+}
+
+// Replaces "ftransform()" (with optional whitespace) with "(ml_MVP * ml_vertex)".
+std::string replace_ftransform(const std::string& src) {
+    const char* key = "ftransform";
+    const size_t klen = 10;
+    size_t pos = src.find(key);
+    if (pos == std::string::npos) return src;
+    std::string out;
+    out.reserve(src.size() + 16);
+    size_t prev = 0;
+    while (pos != std::string::npos) {
+        bool left_ok = (pos == 0) || !is_ident_char(static_cast<unsigned char>(src[pos - 1]));
+        size_t i = skip_ws(src, pos + klen);
+        if (left_ok && i < src.size() && src[i] == '(') {
+            i = skip_ws(src, i + 1);
+            if (i < src.size() && src[i] == ')') {
+                out.append(src, prev, pos - prev);
+                out.append("(ml_MVP * ml_vertex)");
+                prev = i + 1;
+                pos = src.find(key, prev);
+                continue;
+            }
+        }
+        out.append(src, prev, pos + 1 - prev);
+        prev = pos + 1;
+        pos = src.find(key, prev);
+    }
+    out.append(src, prev, src.size() - prev);
+    return out;
+}
+
+// Replaces standalone legacy sampler calls like "texture2D(" -> "texture(".
+std::string replace_call_name(const std::string& src, const char* from, const char* to) {
+    const size_t from_len = std::char_traits<char>::length(from);
+    size_t pos = src.find(from);
+    if (pos == std::string::npos) return src;
+    std::string out;
+    out.reserve(src.size());
+    size_t prev = 0;
+    while (pos != std::string::npos) {
+        bool left_ok = (pos == 0) || !is_ident_char(static_cast<unsigned char>(src[pos - 1]));
+        size_t i = skip_ws(src, pos + from_len);
+        if (left_ok && i < src.size() && src[i] == '(') {
+            out.append(src, prev, pos - prev);
+            out.append(to);
+            out.push_back('(');
+            prev = i + 1;
+            pos = src.find(from, prev);
+            continue;
+        }
+        out.append(src, prev, pos + 1 - prev);
+        prev = pos + 1;
+        pos = src.find(from, prev);
+    }
+    out.append(src, prev, src.size() - prev);
+    return out;
+}
+
+bool is_duplicate_iris_attr_decl(const std::string& trimmed) {
+    size_t i = 0;
+    auto take_word = [&]() -> std::string {
+        i = skip_ws(trimmed, i);
+        size_t start = i;
+        while (i < trimmed.size() && is_ident_char(static_cast<unsigned char>(trimmed[i]))) ++i;
+        return trimmed.substr(start, i - start);
+    };
+    std::string qual = take_word();
+    if (qual != "attribute" && qual != "in") return false;
+    std::string type = take_word();
+    if (type != "vec2" && type != "vec3" && type != "vec4") return false;
+    std::string name = take_word();
+    if (name != "mc_Entity" && name != "at_tangent" && name != "at_midBlock") return false;
+    i = skip_ws(trimmed, i);
+    return i < trimmed.size() && trimmed[i] == ';';
+}
+
+bool is_sampler_type(const std::string& t) {
+    return t == "sampler2D" || t == "sampler3D" || t == "samplerCube" ||
+           t == "sampler2DShadow" || t == "samplerBuffer" ||
+           t == "isampler2D" || t == "isampler3D" || t == "isamplerCube" ||
+           t == "usampler2D" || t == "usampler3D" || t == "usamplerCube";
+}
+
+bool is_value_uniform_type(const std::string& t) {
+    return t == "float" || t == "int" || t == "uint" || t == "bool" ||
+           t == "vec2" || t == "vec3" || t == "vec4" ||
+           t == "ivec2" || t == "ivec3" || t == "ivec4" ||
+           t == "uvec2" || t == "uvec3" || t == "uvec4" ||
+           t == "bvec2" || t == "bvec3" || t == "bvec4" ||
+           t == "mat2" || t == "mat3" || t == "mat4" ||
+           t == "mat2x2" || t == "mat2x3" || t == "mat2x4" ||
+           t == "mat3x2" || t == "mat3x3" || t == "mat3x4" ||
+           t == "mat4x2" || t == "mat4x3" || t == "mat4x4";
+}
+
+void scan_uniforms(const std::string& src,
+                   std::vector<std::string>& out_uniforms,
+                   std::vector<std::string>& out_samplers) {
+    size_t pos = 0;
+    while ((pos = src.find("uniform", pos)) != std::string::npos) {
+        bool left_ok = (pos == 0) || !is_ident_char(static_cast<unsigned char>(src[pos - 1]));
+        size_t i = pos + 7;
+        if (!left_ok || i >= src.size() || !std::isspace(static_cast<unsigned char>(src[i]))) {
+            pos = i;
+            continue;
+        }
+        auto take_word = [&]() -> std::string {
+            i = skip_ws(src, i);
+            size_t s = i;
+            while (i < src.size() && is_ident_char(static_cast<unsigned char>(src[i]))) ++i;
+            return src.substr(s, i - s);
+        };
+        std::string type = take_word();
+        if (type == "highp" || type == "mediump" || type == "lowp") {
+            type = take_word();
+        }
+        std::string name = take_word();
+        if (is_sampler_type(type)) {
+            push_unique(out_samplers, name);
+        } else if (is_value_uniform_type(type)) {
+            push_unique(out_uniforms, name);
+        }
+        pos = i;
+    }
+}
+
+int find_max_frag_data_index(const std::string& src) {
+    int max_idx = -1;
+    const char* key = "gl_FragData";
+    const size_t klen = 11;
+    size_t pos = 0;
+    while ((pos = src.find(key, pos)) != std::string::npos) {
+        bool left_ok = (pos == 0) || !is_ident_char(static_cast<unsigned char>(src[pos - 1]));
+        size_t i = skip_ws(src, pos + klen);
+        if (left_ok && i < src.size() && src[i] == '[') {
+            i = skip_ws(src, i + 1);
+            size_t d0 = i;
+            while (i < src.size() && std::isdigit(static_cast<unsigned char>(src[i]))) ++i;
+            if (i > d0) {
+                int val = std::atoi(src.substr(d0, i - d0).c_str());
+                max_idx = std::max(max_idx, val);
+            }
+        }
+        pos += klen;
+    }
+    return max_idx;
 }
 
 const char* kUniformBlockHeader =
@@ -118,23 +333,15 @@ std::string build_vertex_compat_header(const std::string& src) {
 
 std::string normalize_glsl_to_320es(const std::string& source, ShaderStage stage) {
     const bool uses_frag_color = (source.find("gl_FragColor") != std::string::npos);
-    const bool uses_frag_data  = (source.find("gl_FragData") != std::string::npos);
     const bool uses_ubo_ref    = (source.find("gbufferModelView") != std::string::npos ||
                                   source.find("gbufferProjection") != std::string::npos ||
                                   source.find("shadowModelView") != std::string::npos ||
                                   source.find("sunPosition") != std::string::npos ||
                                   source.find("cameraPosition") != std::string::npos ||
-                                  source.find("frameTimeCounter") != std::string::npos);
-
-    // Collect highest gl_FragData[N] index when used
-    int max_frag_data = -1;
-    if (uses_frag_data) {
-        std::regex fd_re(R"(gl_FragData\s*\[\s*([0-9]+)\s*\])");
-        for (auto it = std::sregex_iterator(source.begin(), source.end(), fd_re);
-             it != std::sregex_iterator(); ++it) {
-            max_frag_data = std::max(max_frag_data, std::atoi((*it)[1].str().c_str()));
-        }
-    }
+                                  source.find("frameTimeCounter") != std::string::npos ||
+                                  source.find("rainCamera") != std::string::npos ||
+                                  source.find("rainCell") != std::string::npos);
+    const int max_frag_data = (stage == ShaderStage::Fragment) ? find_max_frag_data_index(source) : -1;
 
     auto emit_preamble = [&](std::ostringstream& out) {
         out << "#version 320 es\n";
@@ -164,9 +371,8 @@ std::string normalize_glsl_to_320es(const std::string& source, ShaderStage stage
     while (std::getline(iss, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
 
-        std::string trimmed = line;
-        trimmed.erase(trimmed.begin(), std::find_if(trimmed.begin(), trimmed.end(),
-                      [](unsigned char ch) { return !std::isspace(ch); }));
+        size_t first_non_ws = skip_ws(line, 0);
+        std::string trimmed = line.substr(first_non_ws);
 
         if (trimmed.compare(0, 8, "#version") == 0) {
             if (!emitted_version) {
@@ -181,37 +387,34 @@ std::string normalize_glsl_to_320es(const std::string& source, ShaderStage stage
             emitted_version = true;
         }
 
-        // Skip duplicate Iris attribute declarations that our compat header emits with locations.
-        if (stage == ShaderStage::Vertex &&
-            (std::regex_search(trimmed, std::regex(R"(^(?:attribute|in)\s+vec[234]\s+(?:mc_Entity|at_tangent|at_midBlock)\s*;)")) )) {
+        if (stage == ShaderStage::Vertex && is_duplicate_iris_attr_decl(trimmed)) {
             continue;
         }
 
         if (stage == ShaderStage::Vertex) {
-            line = std::regex_replace(line, std::regex(R"(\battribute\s+)"), "in ");
-            line = std::regex_replace(line, std::regex(R"(\bvarying\s+)"), "out ");
-            line = std::regex_replace(line, std::regex(R"(\bftransform\s*\(\s*\))"), "(ml_MVP * ml_vertex)");
-            line = std::regex_replace(line, std::regex(R"(\bgl_ModelViewProjectionMatrix\b)"), "ml_MVP");
-            line = std::regex_replace(line, std::regex(R"(\bgl_ModelViewMatrix\b)"), "ml_ModelView");
-            line = std::regex_replace(line, std::regex(R"(\bgl_ProjectionMatrix\b)"), "ml_Projection");
-            line = std::regex_replace(line, std::regex(R"(\bgl_NormalMatrix\b)"), "mat3(ml_NormalMatrix)");
-            line = std::regex_replace(line, std::regex(R"(\bgl_TextureMatrix\s*\[\s*0\s*\])"), "ml_TexMatrix0");
-            line = std::regex_replace(line, std::regex(R"(\bgl_TextureMatrix\s*\[\s*1\s*\])"), "ml_TexMatrix1");
-            line = std::regex_replace(line, std::regex(R"(\bgl_Vertex\b)"), "ml_vertex");
-            line = std::regex_replace(line, std::regex(R"(\bgl_Color\b)"), "ml_color");
-            line = std::regex_replace(line, std::regex(R"(\bgl_Normal\b)"), "ml_normal");
-            line = std::regex_replace(line, std::regex(R"(\bgl_MultiTexCoord0\b)"), "ml_uv0");
-            line = std::regex_replace(line, std::regex(R"(\bgl_MultiTexCoord1\b)"), "ml_uv1");
+            line = replace_ident(line, "attribute", "in");
+            line = replace_ident(line, "varying", "out");
+            line = replace_ftransform(line);
+            line = replace_ident(line, "gl_ModelViewProjectionMatrix", "ml_MVP");
+            line = replace_ident(line, "gl_ModelViewMatrix", "ml_ModelView");
+            line = replace_ident(line, "gl_ProjectionMatrix", "ml_Projection");
+            line = replace_ident(line, "gl_NormalMatrix", "mat3(ml_NormalMatrix)");
+            line = replace_indexed_ident(line, "gl_TextureMatrix", "ml_TexMatrix", true);
+            line = replace_ident(line, "gl_Vertex", "ml_vertex");
+            line = replace_ident(line, "gl_Color", "ml_color");
+            line = replace_ident(line, "gl_Normal", "ml_normal");
+            line = replace_ident(line, "gl_MultiTexCoord0", "ml_uv0");
+            line = replace_ident(line, "gl_MultiTexCoord1", "ml_uv1");
         } else if (stage == ShaderStage::Fragment) {
-            line = std::regex_replace(line, std::regex(R"(\bvarying\s+)"), "in ");
-            line = std::regex_replace(line, std::regex(R"(\bgl_FragColor\b)"), "ml_frag_color");
-            line = std::regex_replace(line, std::regex(R"(\bgl_FragData\s*\[\s*([0-9]+)\s*\])"), "ml_frag_data_$1");
+            line = replace_ident(line, "varying", "in");
+            line = replace_ident(line, "gl_FragColor", "ml_frag_color");
+            line = replace_indexed_ident(line, "gl_FragData", "ml_frag_data_", false);
         }
 
-        line = std::regex_replace(line, std::regex(R"(\btexture2D\s*\()"), "texture(");
-        line = std::regex_replace(line, std::regex(R"(\btexture2DLod\s*\()"), "textureLod(");
-        line = std::regex_replace(line, std::regex(R"(\btextureCube\s*\()"), "texture(");
-        line = std::regex_replace(line, std::regex(R"(\bshadow2D\s*\()"), "texture(");
+        line = replace_call_name(line, "texture2D", "texture");
+        line = replace_call_name(line, "texture2DLod", "textureLod");
+        line = replace_call_name(line, "textureCube", "texture");
+        line = replace_call_name(line, "shadow2D", "texture");
 
         out << line << '\n';
     }
@@ -235,13 +438,7 @@ bool translate_iris_shader(const std::string& raw_source,
     }
 
     out_shader.glsl_es_source = normalize_glsl_to_320es(preprocessed, stage);
-
-    out_shader.samplers = extract_matches(
-        out_shader.glsl_es_source,
-        std::regex(R"(\buniform\s+(?:highp|mediump|lowp)?\s*[ui]?sampler(?:2D|3D|Cube|2DShadow|Buffer)\s+([A-Za-z_][A-Za-z0-9_]*))"));
-    out_shader.uniforms = extract_matches(
-        out_shader.glsl_es_source,
-        std::regex(R"(\buniform\s+(?:highp|mediump|lowp)?\s*(?:float|int|uint|bool|[iub]?vec[234]|mat[234](?:x[234])?)\s+([A-Za-z_][A-Za-z0-9_]*))"));
+    scan_uniforms(out_shader.glsl_es_source, out_shader.uniforms, out_shader.samplers);
 
 #ifdef METALRTX_HAS_UPSTREAM_SHADERS
     static bool glslang_ready = []() {

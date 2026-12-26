@@ -342,19 +342,26 @@ void run_postprocess(id<MTLDevice> device,
     NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
     float exposureVal = [defaults objectForKey:@"metalrtx_exposure"] ? [defaults floatForKey:@"metalrtx_exposure"] : 1.0f;
     float bloomVal = [defaults objectForKey:@"metalrtx_bloom_strength"] ? [defaults floatForKey:@"metalrtx_bloom_strength"] : 0.35f;
+    float satVal = [defaults objectForKey:@"metalrtx_saturation"] ? [defaults floatForKey:@"metalrtx_saturation"] : 1.12f;
+    float contrastVal = [defaults objectForKey:@"metalrtx_contrast"] ? [defaults floatForKey:@"metalrtx_contrast"] : 1.06f;
+    float vignetteVal = [defaults objectForKey:@"metalrtx_vignette"] ? [defaults floatForKey:@"metalrtx_vignette"] : 0.18f;
+    int32_t autoExp = ([defaults objectForKey:@"metalrtx_auto_exposure"] != nil)
+        ? ([defaults boolForKey:@"metalrtx_auto_exposure"] ? 1 : 0) : 1;
+    int32_t tonemapMode = ([defaults objectForKey:@"metalrtx_tonemap"] != nil)
+        ? static_cast<int32_t>([defaults integerForKey:@"metalrtx_tonemap"]) : 1;
 
     PostLook look{};
     look.tint[0] = 1.0f; look.tint[1] = 1.0f; look.tint[2] = 1.0f;
     look.exposure = (exposureVal > 0.0f) ? exposureVal : 1.0f;
     look.exposure_compensation = 1.0f;
     look.hdr_strength = 0.25f;
-    look.saturation = 1.12f;
-    look.contrast = 1.06f;
-    look.vignette = 0.18f;
+    look.saturation = satVal;
+    look.contrast = contrastVal;
+    look.vignette = vignetteVal;
     look.bloom_intensity = bloomVal;
     look.bloom_threshold = 0.72f;
-    look.tonemap = 1; // ACES
-    look.auto_exposure = 1;
+    look.tonemap = tonemapMode; // 0=Reinhard, 1=ACES, 2=AgX, 3=PBR Neutral
+    look.auto_exposure = autoExp;
     look.srgb = 0;
 
     PostAdapt adapt{ 0.22f, 0.08f, 0.5f, 2.2f };
@@ -488,6 +495,7 @@ void MetalRenderer::configure_plan(const metalrtx_iris::IrisPipelinePlan& plan) 
     shadow_res_ = plan.directives.shadow_map_resolution;
     width_ = 0;
     height_ = 0;
+    translated_msl_cache_.clear();
     if (pipeline_cache_) {
         [pipeline_cache_ removeAllObjects];
     }
@@ -564,9 +572,24 @@ id<MTLRenderPipelineState> MetalRenderer::pipeline_for(const std::string& cache_
     pso_desc.fragmentFunction = ffn;
     pso_desc.colorAttachments[0].pixelFormat = color_format;
     pso_desc.depthAttachmentPixelFormat = depth_format;
+    auto& ps = post_state();
+    if (@available(iOS 14.0, *)) {
+        if (ps.binaryArchive) {
+            pso_desc.binaryArchives = @[ ps.binaryArchive ];
+        }
+    }
 
     id<MTLRenderPipelineState> pso = [device_ newRenderPipelineStateWithDescriptor:pso_desc error:&err];
     if (!pso) return nil;
+    if (@available(iOS 14.0, *)) {
+        if (ps.binaryArchive && ps.archiveURL) {
+            NSError* perr = nil;
+            if ([ps.binaryArchive addRenderPipelineFunctionsWithDescriptor:pso_desc error:&perr]) {
+                NSError* serr = nil;
+                [ps.binaryArchive serializeToURL:ps.archiveURL error:&serr];
+            }
+        }
+    }
     pipeline_cache_[key] = pso;
     return pso;
 }
@@ -615,20 +638,29 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
         const auto* spec = gles_.plan().find_stage(pass.stage_name);
         if (!spec || spec->fragment_source.empty()) continue;
 
-        metalrtx_iris::GlslPreprocessor pp;
-        metalrtx_iris::TranslatedShader frag;
-        std::string err;
-        if (!metalrtx_iris::translate_iris_shader(
-                spec->fragment_source,
-                metalrtx_iris::ShaderStage::Fragment,
-                spec->name + ".fsh",
-                pp, frag, err) || !frag.used_spirv_cross) {
-            continue;
+        // Cache translated MSL per stage so glslang + SPIRV-Cross never run per frame.
+        std::string msl_source;
+        auto cached_it = translated_msl_cache_.find(spec->name);
+        if (cached_it != translated_msl_cache_.end()) {
+            msl_source = cached_it->second;
+        } else {
+            metalrtx_iris::GlslPreprocessor pp;
+            metalrtx_iris::TranslatedShader frag;
+            std::string err;
+            if (metalrtx_iris::translate_iris_shader(
+                    spec->fragment_source,
+                    metalrtx_iris::ShaderStage::Fragment,
+                    spec->name + ".fsh",
+                    pp, frag, err) && frag.used_spirv_cross) {
+                msl_source = frag.metal_msl_source;
+            }
+            translated_msl_cache_[spec->name] = msl_source;
         }
+        if (msl_source.empty()) continue;
 
         metalrtx_iris::CacheKeyBuilder ck;
         ck.update_string(spec->name);
-        ck.update_string(frag.metal_msl_source);
+        ck.update_string(msl_source);
         id<MTLTexture> target = (pass.phase == metalrtx_iris::StagePhase::Final || pass.color_outputs.empty())
             ? drawable_texture
             : colortex(pass.color_outputs[0], true);
@@ -636,7 +668,7 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
 
         id<MTLRenderPipelineState> pso = pipeline_for(
             ck.hex(),
-            [NSString stringWithUTF8String:frag.metal_msl_source.c_str()],
+            [NSString stringWithUTF8String:msl_source.c_str()],
             @"main0",
             @"main0",
             target.pixelFormat,

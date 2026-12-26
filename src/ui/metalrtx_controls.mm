@@ -152,19 +152,23 @@
 @implementation MetalRTXSlider {
     UISlider* _slider;
     NSInteger _steps;
+    NSInteger _lastStep;
+    void (^_onChange)(NSInteger);
 }
 
 - (instancetype)initWithSteps:(NSInteger)steps step:(NSInteger)step {
     self = [super initWithFrame:CGRectZero];
     if (self) {
         _steps = (steps > 0) ? steps : 1;
+        _lastStep = (step < 0) ? 0 : ((step > _steps) ? _steps : step);
         _slider = [[UISlider alloc] init];
         _slider.minimumValue = 0.0f;
         _slider.maximumValue = static_cast<float>(_steps);
-        _slider.value = static_cast<float>(step);
+        _slider.value = static_cast<float>(_lastStep);
         _slider.minimumTrackTintColor = metalrtx::theme::primary();
         _slider.maximumTrackTintColor = metalrtx::theme::outline_variant();
         _slider.translatesAutoresizingMaskIntoConstraints = NO;
+        [_slider addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];
         [self addSubview:_slider];
 
         [NSLayoutConstraint activateConstraints:@[
@@ -175,6 +179,21 @@
         ]];
     }
     return self;
+}
+
+- (void)setChangeHandler:(void (^)(NSInteger step))handler {
+    _onChange = [handler copy];
+}
+
+- (void)sliderChanged:(UISlider*)sender {
+    NSInteger snapped = static_cast<NSInteger>(lroundf(sender.value));
+    if (snapped < 0) snapped = 0;
+    if (snapped > _steps) snapped = _steps;
+    sender.value = static_cast<float>(snapped);
+    if (snapped != _lastStep) {
+        _lastStep = snapped;
+        if (_onChange) _onChange(snapped);
+    }
 }
 
 @end

@@ -120,6 +120,7 @@ NSArray<NSString*>* list_installed_packs();
             if (!strongSelf) return;
             [[NSUserDefaults standardUserDefaults] setObject:name forKey:@"metalrtx_java_pack"];
             strongSelf->_selectedPack = name;
+            metalrtx::java_packs_install();
             [strongSelf showPacks];
         }];
         [_stack addArrangedSubview:btn];
@@ -143,8 +144,40 @@ NSArray<NSString*>* list_installed_packs();
     [toggleRow addArrangedSubview:sw];
     [_stack addArrangedSubview:toggleRow];
 
-    [_stack addArrangedSubview:metalrtx::theme::text(@"Shadow Distance", metalrtx::theme::Type::Caption)];
-    [_stack addArrangedSubview:[[MetalRTXSlider alloc] initWithSteps:16 step:6]];
+    auto add_float_slider = [&](NSString* title, NSString* key, float defVal, float minVal, float maxVal, NSInteger steps) {
+        float cur = ([defaults objectForKey:key] != nil) ? [defaults floatForKey:key] : defVal;
+        float t = (maxVal > minVal) ? (cur - minVal) / (maxVal - minVal) : 0.0f;
+        NSInteger initStep = static_cast<NSInteger>(lroundf(t * static_cast<float>(steps)));
+        UILabel* lbl = metalrtx::theme::text([NSString stringWithFormat:@"%@: %.2f", title, cur], metalrtx::theme::Type::Caption);
+        MetalRTXSlider* sl = [[MetalRTXSlider alloc] initWithSteps:steps step:initStep];
+        [sl setChangeHandler:^(NSInteger step) {
+            float val = minVal + (maxVal - minVal) * (static_cast<float>(step) / static_cast<float>(steps));
+            [[NSUserDefaults standardUserDefaults] setFloat:val forKey:key];
+            lbl.text = [NSString stringWithFormat:@"%@: %.2f", title, val];
+        }];
+        [_stack addArrangedSubview:lbl];
+        [_stack addArrangedSubview:sl];
+    };
+
+    add_float_slider(@"Shadow Distance", @"metalrtx_shadow_distance", 96.0f, 32.0f, 256.0f, 14);
+    add_float_slider(@"Exposure", @"metalrtx_exposure", 1.0f, 0.25f, 3.0f, 22);
+    add_float_slider(@"Bloom", @"metalrtx_bloom_strength", 0.35f, 0.0f, 1.5f, 15);
+    add_float_slider(@"Saturation", @"metalrtx_saturation", 1.12f, 0.5f, 2.0f, 15);
+    add_float_slider(@"Contrast", @"metalrtx_contrast", 1.06f, 0.7f, 1.6f, 18);
+    add_float_slider(@"Vignette", @"metalrtx_vignette", 0.18f, 0.0f, 0.8f, 16);
+
+    UIStackView* aeRow = [[UIStackView alloc] init];
+    aeRow.axis = UILayoutConstraintAxisHorizontal;
+    aeRow.alignment = UIStackViewAlignmentCenter;
+    [aeRow addArrangedSubview:metalrtx::theme::text(@"Auto Exposure", metalrtx::theme::Type::Body)];
+    MetalRTXSwitch* aeSw = [[MetalRTXSwitch alloc] initWithFrame:CGRectZero];
+    aeSw.on = ([defaults objectForKey:@"metalrtx_auto_exposure"] != nil)
+        ? [defaults boolForKey:@"metalrtx_auto_exposure"] : YES;
+    [aeSw setChangeHandler:^(BOOL on) {
+        [[NSUserDefaults standardUserDefaults] setBool:(on == YES) forKey:@"metalrtx_auto_exposure"];
+    }];
+    [aeRow addArrangedSubview:aeSw];
+    [_stack addArrangedSubview:aeRow];
 }
 
 - (void)resetGroup {}
@@ -155,6 +188,10 @@ NSArray<NSString*>* list_installed_packs();
     [defaults removeObjectForKey:@"metalrtx_shadow_distance"];
     [defaults removeObjectForKey:@"metalrtx_exposure"];
     [defaults removeObjectForKey:@"metalrtx_bloom_strength"];
+    [defaults removeObjectForKey:@"metalrtx_saturation"];
+    [defaults removeObjectForKey:@"metalrtx_contrast"];
+    [defaults removeObjectForKey:@"metalrtx_vignette"];
+    [defaults removeObjectForKey:@"metalrtx_auto_exposure"];
     [defaults removeObjectForKey:@"metalrtx_ao_strength"];
     [self refresh];
 }

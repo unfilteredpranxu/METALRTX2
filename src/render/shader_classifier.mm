@@ -1,3 +1,4 @@
+#include "metalrtx/bedrock_frame.hpp"
 #include "metalrtx/hooks.hpp"
 #include "metalrtx/metalrtx_encoder.hpp"
 #include "metalrtx/modules.hpp"
@@ -76,35 +77,47 @@ void classify_text(NSString* text, MetalRTXFacts* facts) {
 
 void classify_reflection(MTLRenderPipelineReflection* reflection, MetalRTXFacts* facts) {
     if (!reflection) return;
-    auto check_binding = [&](NSString* name, NSUInteger index) {
+    auto check_binding = [&](NSString* name, NSUInteger index, BOOL isTexture) {
         if (!name) return;
-        if ([name isEqualToString:@"s_WeatherTexture"]) {
-            facts.isWeather = YES;
-            facts.primaryTextureIndex = static_cast<NSInteger>(index);
-        } else if ([name isEqualToString:@"s_SkyTexture"] || [name isEqualToString:@"s_SunMoonTexture"]) {
-            facts.isSky = YES;
-            facts.primaryTextureIndex = static_cast<NSInteger>(index);
-        } else if ([name isEqualToString:@"s_ParticleTexture"] ||
-                   [name isEqualToString:@"s_BeaconTexture"] ||
-                   [name isEqualToString:@"s_CracksTexture"] ||
-                   [name isEqualToString:@"s_GlyphTexture"] ||
-                   [name isEqualToString:@"s_FlameAtlas"] ||
-                   [name isEqualToString:@"s_ParallaxTexture"] ||
-                   [name isEqualToString:@"s_GlintTexture"]) {
+        const char* utf8 = name.UTF8String;
+        if (!utf8) return;
+        std::string sym(utf8);
+        uint32_t flags = metalrtx_iris::classify_bedrock_symbol(sym);
+        if (flags & metalrtx_iris::BedrockFlagWeather) facts.isWeather = YES;
+        if (flags & metalrtx_iris::BedrockFlagSky) facts.isSky = YES;
+        if (flags & metalrtx_iris::BedrockFlagEntity) facts.isEntity = YES;
+        if (flags & metalrtx_iris::BedrockFlagTerrainLike) facts.isTerrain = YES;
+        if (isTexture && metalrtx_iris::is_bedrock_primary_sampler(sym)) {
             facts.primaryTextureIndex = static_cast<NSInteger>(index);
         }
     };
     if (@available(iOS 16.0, *)) {
         for (id<MTLBinding> binding in reflection.fragmentBindings) {
-            if (binding.type != MTLBindingTypeTexture) continue;
-            check_binding(binding.name, binding.index);
+            if (binding.type == MTLBindingTypeTexture) {
+                check_binding(binding.name, binding.index, YES);
+            } else if (binding.type == MTLBindingTypeBuffer) {
+                check_binding(binding.name, binding.index, NO);
+            }
+        }
+        for (id<MTLBinding> binding in reflection.vertexBindings) {
+            if (binding.type == MTLBindingTypeBuffer) {
+                check_binding(binding.name, binding.index, NO);
+            }
         }
     } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         for (MTLArgument* arg in reflection.fragmentArguments) {
-            if (arg.type != MTLArgumentTypeTexture) continue;
-            check_binding(arg.name, arg.index);
+            if (arg.type == MTLArgumentTypeTexture) {
+                check_binding(arg.name, arg.index, YES);
+            } else if (arg.type == MTLArgumentTypeBuffer) {
+                check_binding(arg.name, arg.index, NO);
+            }
+        }
+        for (MTLArgument* arg in reflection.vertexArguments) {
+            if (arg.type == MTLArgumentTypeBuffer) {
+                check_binding(arg.name, arg.index, NO);
+            }
         }
 #pragma clang diagnostic pop
     }

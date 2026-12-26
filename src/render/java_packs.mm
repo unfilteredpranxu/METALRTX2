@@ -38,19 +38,35 @@ NSArray<NSString*>* list_installed_packs() {
     return [out sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
 }
 
-/// Loads saved shader pack selection from NSUserDefaults key "metalrtx_java_pack"
+/// Loads saved shader pack selection from NSUserDefaults key "metalrtx_java_pack".
+/// Relative filenames (stored by the pack browser UI) are resolved against
+/// Documents/MetalRTX/packs/.
 void java_packs_install() {
     NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
     NSString* saved = [defaults stringForKey:kJavaPackKey];
     if (saved.length == 0) {
+        gActivePackPath.clear();
+        metalrtx_iris::IrisPipelinePlan empty_plan;
+        gRuntime.configure(empty_plan);
+        renderer::MetalRenderer::shared().configure_plan(empty_plan);
         return;
     }
-    gActivePackPath = saved.UTF8String;
+
+    NSString* resolved = saved;
+    if (![saved isAbsolutePath]) {
+        NSArray<NSString*>* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        if (docs.count > 0) {
+            NSString* packDir = [[docs.firstObject stringByAppendingPathComponent:@"MetalRTX"]
+                                 stringByAppendingPathComponent:@"packs"];
+            resolved = [packDir stringByAppendingPathComponent:saved];
+        }
+    }
+    gActivePackPath = resolved.UTF8String;
 
     metalrtx_iris::IrisFiles files;
     std::string err;
     bool loaded = false;
-    NSString* lower = [saved lowercaseString];
+    NSString* lower = [resolved lowercaseString];
     if ([lower hasSuffix:@".zip"]) {
         loaded = metalrtx_iris::load_iris_pack_zip(gActivePackPath, files, err);
     } else {
