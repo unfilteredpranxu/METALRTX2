@@ -3,6 +3,7 @@
 #include "metalrtx/iris_pipeline.hpp"
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace metalrtx_iris {
@@ -56,5 +57,17 @@ std::vector<ResolvedPassAttachments> resolve_pass_ping_pong(const IrisPipelinePl
 bool matches_block_state_rule(const std::string& prop_key,
                               const std::string& expected_val,
                               const std::string& actual_val);
+
+/// Returns all canonical block-state property keys tracked for Iris block.properties
+/// matching (waterlogged, berries, layers, moisture, vault_state, etc.).
+const std::vector<std::string>& canonical_block_state_keys();
+
+/// Returns true if key is one of the canonical Minecraft block-state keys.
+bool is_known_block_state_key(const std::string& key);
+
+/// Evaluates a colon- or space-separated rule list (e.g. "waterlogged=true powered=false")
+/// against a map of actual block-state properties.
+bool matches_block_state_rule_list(const std::string& rules,
+                                   const std::vector<std::pair<std::string, std::string>>& actual_props);
 
 } // namespace metalrtx_iris

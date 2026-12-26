@@ -31,7 +31,13 @@ struct PackDirectives {
     float sun_path_rotation = -40.0f;
     float eye_brightness_halflife = 10.0f;
     float center_depth_halflife = 1.0f;
+    float wetness_halflife = 600.0f;
+    float dryness_halflife = 200.0f;
+    float ambient_occlusion_level = 1.0f;
     bool shadow_hardware_filtering = true;
+    bool generate_shadow_mipmap = false;
+    bool shadowtex0_mipmap = false;
+    bool shadowtex1_mipmap = false;
     std::array<ColortexFormat, 16> colortex_formats;
     std::array<bool, 16> colortex_clear;
     std::array<bool, 16> colortex_mipmap;

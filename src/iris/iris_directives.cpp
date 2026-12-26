@@ -122,9 +122,12 @@ ColortexFormat parse_colortex_format(const std::string& token, bool* recognized)
     if (up == "RG16F" || up == "RG16") return ColortexFormat::RG16F;
     if (up == "RG32F") return ColortexFormat::RG32F;
     if (up == "R16F" || up == "R16") return ColortexFormat::R16F;
-    if (up == "R32F") return ColortexFormat::R32F;
-    if (up == "RGB8") return ColortexFormat::RGB8;
-    if (up == "RGBA8" || up == "RGBA") return ColortexFormat::RGBA8;
+    if (up == "R32F" || up == "R32I" || up == "R32UI") return ColortexFormat::R32F;
+    if (up == "RGB8" || up == "R8" || up == "RG8") return ColortexFormat::RGB8;
+    if (up == "RGBA8" || up == "RGBA" || up == "RGBA8_SNORM" || up == "RGB10_A2") return ColortexFormat::RGBA8;
+    if (up == "RGBA16_SNORM") return ColortexFormat::RGBA16F;
+    if (up == "RG32UI") return ColortexFormat::RG32F;
+    if (up == "RGBA32UI") return ColortexFormat::RGBA32F;
     if (recognized) *recognized = false;
     return ColortexFormat::RGBA8;
 }
@@ -196,11 +199,20 @@ void parse_pack_const_directives(const std::string& source, PackDirectives& out)
             else if (name == "sunPathRotation") out.sun_path_rotation = v;
             else if (name == "eyeBrightnessHalflife") out.eye_brightness_halflife = v;
             else if (name == "centerDepthHalflife") out.center_depth_halflife = v;
+            else if (name == "wetnessHalflife") out.wetness_halflife = v;
+            else if (name == "drynessHalflife") out.dryness_halflife = v;
+            else if (name == "ambientOcclusionLevel") out.ambient_occlusion_level = v;
         } else if (type == "bool") {
             if (val != "true" && val != "false") continue;
             bool b = (val == "true");
             if (name == "shadowHardwareFiltering") {
                 out.shadow_hardware_filtering = b;
+            } else if (name == "generateShadowMipmap") {
+                out.generate_shadow_mipmap = b;
+            } else if (name == "shadowtex0Mipmap") {
+                out.shadowtex0_mipmap = b;
+            } else if (name == "shadowtex1Mipmap") {
+                out.shadowtex1_mipmap = b;
             } else if (name.compare(0, 8, "colortex") == 0) {
                 size_t pos = 8;
                 while (pos < name.size() && std::isdigit(static_cast<unsigned char>(name[pos]))) ++pos;

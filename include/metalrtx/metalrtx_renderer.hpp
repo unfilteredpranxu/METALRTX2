@@ -3,6 +3,7 @@
 #include "metalrtx/iris_gles.hpp"
 #include "metalrtx/iris_pipeline.hpp"
 #include "metalrtx/iris_translate.hpp"
+#include "metalrtx/metal_translator.hpp"
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -16,6 +17,11 @@ struct CachedIrisPassProgram {
     std::string vertex_msl;
     std::string fragment_msl;
     std::vector<metalrtx_iris::SamplerBinding> sampler_bindings;
+    std::vector<metalrtx_iris::PlainUniformField> plain_uniform_fields;
+    uint32_t plain_uniform_size = 0;
+    int iris_ubo_slot = -1;
+    int plain_ubo_slot = -1;
+    bool has_plain_uniforms = false;
     bool valid = false;
 };
 
@@ -30,8 +36,14 @@ public:
     void set_device(id<MTLDevice> device);
     void configure_plan(const metalrtx_iris::IrisPipelinePlan& plan);
     void configure_plan(const metalrtx_iris::IrisPipelinePlan& plan,
-                        const metalrtx_iris::IrisFiles& files);
+                        const metalrtx_iris::IrisFiles& files,
+                        const std::map<std::string, std::string>& option_overrides = {});
     void set_scene_depth(id<MTLTexture> depth_tex);
+    /// Re-plans active shader stages when player switches dimension (0=Overworld, 1=Nether, 2=End).
+    void set_dimension(int dimension);
+    /// Reads the cached postprocess look values (never queries CFPrefs per frame).
+    void current_look_values(float& exposure, float& bloom, float& saturation,
+                             float& contrast, float& vignette) const;
     void ensure_targets(NSUInteger width, NSUInteger height);
 
     /// Compiles and caches vertex+fragment MSL (single source) into an MTLRenderPipelineState.
@@ -65,28 +77,39 @@ public:
 private:
     MetalRenderer() = default;
     void ensure_noise_and_sampler();
+    void prewarm_world_stage_diagnostics_locked();
 
     id<MTLDevice> device_ = nil;
     metalrtx_iris::IrisGles gles_;
     metalrtx_iris::IrisFiles pack_files_;
+    std::map<std::string, std::string> option_overrides_;
     bool has_pack_files_ = false;
+    bool world_diagnostics_logged_ = false;
     NSUInteger width_ = 0;
     NSUInteger height_ = 0;
     int shadow_res_ = 2048;
+    int current_dimension_ = 0;
 
     id<MTLTexture> colortex_a_[16]{};
     id<MTLTexture> colortex_b_[16]{};
     id<MTLTexture> depthtex_[3]{};
     id<MTLTexture> shadowtex_[2]{};
+    id<MTLTexture> shadowcolor_[2]{};
     id<MTLTexture> noisetex_ = nil;
+    id<MTLTexture> flat_normal_tex_ = nil;
+    id<MTLTexture> default_spec_tex_ = nil;
+    id<MTLTexture> lightmap_tex_ = nil;
+    id<MTLTexture> white_tex_ = nil;
     id<MTLTexture> last_scene_depth_ = nil;
     id<MTLSamplerState> linear_repeat_sampler_ = nil;
     id<MTLBuffer> uniform_ring_[3]{};
+    id<MTLBuffer> plain_uniform_ring_[3]{};
     NSUInteger frame_slot_ = 0;
 
     mutable std::mutex state_mutex_;
     NSMutableDictionary<NSString*, id<MTLRenderPipelineState>>* pipeline_cache_ = nil;
     std::unordered_map<std::string, CachedIrisPassProgram> translated_pass_cache_;
+    std::unordered_map<std::string, CachedIrisPassProgram> translated_world_cache_;
 };
 
 } // namespace metalrtx::renderer

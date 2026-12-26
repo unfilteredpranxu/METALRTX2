@@ -114,7 +114,10 @@ bool parse_loose_uniform_line(const std::string& line,
         if (i >= line.size() || line[i] != ']') return false;
         i = skip_ws(line, i + 1);
     }
-    // Skip optional "= default" only if simple scalar; otherwise require ';'
+    // Skip optional "= default" initializer since Vulkan GLSL 320 es forbids loose uniform defaults.
+    if (i < line.size() && line[i] == '=') {
+        while (i < line.size() && line[i] != ';') ++i;
+    }
     if (i >= line.size() || line[i] != ';') return false;
 
     out_type = std::move(type);
@@ -254,6 +257,83 @@ PackedUniformBlock pack_loose_uniforms_to_std140(const std::string& glsl_source,
     }
     res.rewritten_glsl = out.str();
     return res;
+}
+
+void fill_plain_uniform_buffer(const std::vector<PlainUniformField>& fields,
+                               uint32_t total_size,
+                               const std::map<std::string, float>& values,
+                               std::vector<uint8_t>& out_bytes) {
+    uint32_t alloc = align_up(std::max<uint32_t>(total_size, 16u), 16u);
+    out_bytes.assign(alloc, 0u);
+
+    auto get_val = [&values](const std::string& name, float fallback = 0.0f) -> float {
+        auto it = values.find(name);
+        return (it != values.end()) ? it->second : fallback;
+    };
+
+    for (const auto& f : fields) {
+        if (f.offset + f.size > out_bytes.size()) continue;
+        uint8_t* dst = out_bytes.data() + f.offset;
+        if (f.type == "float") {
+            float v = get_val(f.name, 0.0f);
+            std::memcpy(dst, &v, 4);
+        } else if (f.type == "int" || f.type == "bool") {
+            int32_t iv = static_cast<int32_t>(get_val(f.name, 0.0f));
+            std::memcpy(dst, &iv, 4);
+        } else if (f.type == "uint") {
+            float fv = get_val(f.name, 0.0f);
+            uint32_t uv = (fv > 0.0f) ? static_cast<uint32_t>(fv) : 0u;
+            std::memcpy(dst, &uv, 4);
+        } else if (f.type == "vec2") {
+            float v[2] = { get_val(f.name + "X", get_val(f.name, 0.0f)), get_val(f.name + "Y", 0.0f) };
+            std::memcpy(dst, v, 8);
+        } else if (f.type == "ivec2") {
+            int32_t v[2] = {
+                static_cast<int32_t>(get_val(f.name + "X", get_val(f.name, 0.0f))),
+                static_cast<int32_t>(get_val(f.name + "Y", 0.0f))
+            };
+            std::memcpy(dst, v, 8);
+        } else if (f.type == "mat4") {
+            float id[16]{};
+            id[0] = 1.0f; id[5] = 1.0f; id[10] = 1.0f; id[15] = 1.0f;
+            if (f.size >= 64) std::memcpy(dst, id, 64);
+        } else if (f.type == "mat3") {
+            // std140 mat3 has 3 columns padded to 16 bytes each
+            float col0[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+            float col1[4] = { 0.0f, 1.0f, 0.0f, 0.0f };
+            float col2[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
+            if (f.size >= 48) {
+                std::memcpy(dst + 0, col0, 16);
+                std::memcpy(dst + 16, col1, 16);
+                std::memcpy(dst + 32, col2, 16);
+            }
+        }
+    }
+}
+
+int find_msl_uniform_buffer_slot(const std::string& msl_source, const std::string& block_name) {
+    if (msl_source.empty() || block_name.empty()) return -1;
+    // Match SPIRV-Cross parameter declarations like: "constant MLIrisUniforms& _12 [[buffer(0)]]"
+    size_t pos = 0;
+    while ((pos = msl_source.find(block_name, pos)) != std::string::npos) {
+        size_t after = pos + block_name.size();
+        if (after < msl_source.size() && msl_source[after] == '&') {
+            size_t bpos = msl_source.find("[[buffer(", after);
+            size_t comma = msl_source.find(',', after);
+            size_t close_p = msl_source.find(')', after);
+            if (bpos != std::string::npos &&
+                (comma == std::string::npos || bpos < comma) &&
+                (close_p == std::string::npos || bpos < close_p)) {
+                size_t d0 = bpos + 9;
+                size_t d1 = msl_source.find(")]]", d0);
+                if (d1 != std::string::npos && d1 > d0) {
+                    return static_cast<int>(std::strtol(msl_source.substr(d0, d1 - d0).c_str(), nullptr, 10));
+                }
+            }
+        }
+        pos = after;
+    }
+    return -1;
 }
 
 std::string metal_share_samplers(const std::string& msl_source,

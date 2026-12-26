@@ -18,6 +18,59 @@ IrisUniforms::IrisUniforms() {
     values_["eyeSkyLight"] = 240.0f;
     values_["eyeBrightnessHalflife"] = 10.0f;
     values_["centerDepthHalflife"] = 1.0f;
+    values_["alphaTestRef"] = 0.1f;
+    values_["atlasSize"] = 1024.0f;
+    values_["bedrockLevel"] = -64.0f;
+    values_["biome"] = 1.0f;
+    values_["biome_category"] = 0.0f;
+    values_["biome_precipitation"] = 0.0f;
+    values_["blindness"] = 0.0f;
+    values_["blockEntityId"] = 0.0f;
+    values_["centerDepthSmooth"] = 0.5f;
+    values_["cloudHeight"] = 192.0f;
+    values_["cloudTime"] = 0.0f;
+    values_["constantMood"] = 0.0f;
+    values_["currentPlayerAir"] = 300.0f;
+    values_["currentPlayerArmor"] = 0.0f;
+    values_["currentPlayerHealth"] = 20.0f;
+    values_["currentPlayerHunger"] = 20.0f;
+    values_["currentRenderedItemId"] = 0.0f;
+    values_["darknessFactor"] = 0.0f;
+    values_["darknessLightFactor"] = 0.0f;
+    values_["entityId"] = 0.0f;
+    values_["eyeAltitude"] = 64.0f;
+    values_["firstPersonCamera"] = 1.0f;
+    values_["fogDensity"] = 0.0f;
+    values_["fogMode"] = 9729.0f;
+    values_["fogShape"] = 0.0f;
+    values_["hasCeiling"] = 0.0f;
+    values_["hasSkylight"] = 1.0f;
+    values_["heightLimit"] = 384.0f;
+    values_["heldBlockLightValue"] = 0.0f;
+    values_["heldBlockLightValue2"] = 0.0f;
+    values_["heldItemId"] = 0.0f;
+    values_["heldItemId2"] = 0.0f;
+    values_["hideGUI"] = 0.0f;
+    values_["isEyeInWater"] = 0.0f;
+    values_["isRightHanded"] = 1.0f;
+    values_["isSpectator"] = 0.0f;
+    values_["is_on_ground"] = 1.0f;
+    values_["logicalHeightLimit"] = 384.0f;
+    values_["maxPlayerAir"] = 300.0f;
+    values_["maxPlayerArmor"] = 20.0f;
+    values_["maxPlayerHealth"] = 20.0f;
+    values_["maxPlayerHunger"] = 20.0f;
+    values_["moonPhase"] = 0.0f;
+    values_["nightVision"] = 0.0f;
+    values_["playerMood"] = 0.0f;
+    values_["rainfall"] = 0.0f;
+    values_["screenBrightness"] = 0.5f;
+    values_["seaLevel"] = 63.0f;
+    values_["shadowAngle"] = 0.25f;
+    values_["sunAngle"] = 0.25f;
+    values_["temperature"] = 0.8f;
+    values_["thunderStrength"] = 0.0f;
+    values_["worldDay"] = 0.0f;
 
     metalrtx_windows::mat4_identity(gpu_.gbufferModelView);
     metalrtx_windows::mat4_identity(gpu_.gbufferModelViewInverse);
@@ -30,6 +83,8 @@ IrisUniforms::IrisUniforms() {
     metalrtx_windows::mat4_identity(gpu_.shadowProjection);
     metalrtx_windows::mat4_identity(gpu_.shadowProjectionInverse);
     gpu_.upPosition[1] = 1.0f;
+    gpu_.playerLookVector[2] = -1.0f;
+    gpu_.playerBodyVector[2] = -1.0f;
     gpu_.viewWidth = 1280.0f;
     gpu_.viewHeight = 720.0f;
     gpu_.aspectRatio = 1280.0f / 720.0f;
@@ -37,6 +92,15 @@ IrisUniforms::IrisUniforms() {
     gpu_.farPlane = 256.0f;
     gpu_.sunPathRotation = -40.0f;
     gpu_.shadowDistance = 128.0f;
+    gpu_.alphaTestRef = 0.1f;
+    gpu_.fogMode = 9729;
+    gpu_.bedrockLevel = -64;
+    gpu_.heightLimit = 384;
+    gpu_.logicalHeightLimit = 384;
+    gpu_.seaLevel = 63;
+    gpu_.cloudHeight = 192.0f;
+    gpu_.hasSkylight = 1;
+    gpu_.hasCeiling = 0;
 }
 
 void IrisUniforms::set_properties(const ShaderOptionStore& props) {
@@ -181,6 +245,71 @@ void IrisUniforms::update_frame(const FrameInputs& in) {
     gpu_.shadowLightPosition[1] = day ? sy : -sy;
     gpu_.shadowLightPosition[2] = day ? sz : -sz;
     gpu_.shadowLightPosition[3] = 0.0f;
+
+    // Populate extended Iris 1.7+ camera, celestial, and world metadata uniforms
+    const float prev_fx = std::floor(gpu_.previousCameraPosition[0]);
+    const float prev_fy = std::floor(gpu_.previousCameraPosition[1]);
+    const float prev_fz = std::floor(gpu_.previousCameraPosition[2]);
+    gpu_.cameraPositionInt[0] = static_cast<int32_t>(cellX);
+    gpu_.cameraPositionInt[1] = static_cast<int32_t>(cellY);
+    gpu_.cameraPositionInt[2] = static_cast<int32_t>(cellZ);
+    gpu_.cameraPositionInt[3] = 0;
+    gpu_.cameraPositionFract[0] = in.camera_pos[0] - cellX;
+    gpu_.cameraPositionFract[1] = in.camera_pos[1] - cellY;
+    gpu_.cameraPositionFract[2] = in.camera_pos[2] - cellZ;
+    gpu_.cameraPositionFract[3] = 0.0f;
+    gpu_.previousCameraPositionInt[0] = static_cast<int32_t>(prev_fx);
+    gpu_.previousCameraPositionInt[1] = static_cast<int32_t>(prev_fy);
+    gpu_.previousCameraPositionInt[2] = static_cast<int32_t>(prev_fz);
+    gpu_.previousCameraPositionInt[3] = 0;
+    gpu_.previousCameraPositionFract[0] = gpu_.previousCameraPosition[0] - prev_fx;
+    gpu_.previousCameraPositionFract[1] = gpu_.previousCameraPosition[1] - prev_fy;
+    gpu_.previousCameraPositionFract[2] = gpu_.previousCameraPosition[2] - prev_fz;
+    gpu_.previousCameraPositionFract[3] = 0.0f;
+
+    // Forward look vector from inverse model-view (-Z column)
+    gpu_.playerLookVector[0] = -gpu_.gbufferModelViewInverse[8];
+    gpu_.playerLookVector[1] = -gpu_.gbufferModelViewInverse[9];
+    gpu_.playerLookVector[2] = -gpu_.gbufferModelViewInverse[10];
+    gpu_.playerLookVector[3] = 0.0f;
+    float bx = gpu_.playerLookVector[0];
+    float bz = gpu_.playerLookVector[2];
+    float blen = std::sqrt(bx * bx + bz * bz);
+    if (blen > 1e-4f) {
+        gpu_.playerBodyVector[0] = bx / blen;
+        gpu_.playerBodyVector[1] = 0.0f;
+        gpu_.playerBodyVector[2] = bz / blen;
+    } else {
+        gpu_.playerBodyVector[0] = 0.0f;
+        gpu_.playerBodyVector[1] = 0.0f;
+        gpu_.playerBodyVector[2] = -1.0f;
+    }
+    gpu_.playerBodyVector[3] = 0.0f;
+
+    float wrapped_sun_angle = static_cast<float>((in.world_time % 24000 + 24000) % 24000) / 24000.0f;
+    gpu_.sunAngle = wrapped_sun_angle;
+    gpu_.shadowAngle = day ? wrapped_sun_angle : std::fmod(wrapped_sun_angle + 0.5f, 1.0f);
+    gpu_.eyeAltitude = in.camera_pos[1];
+    gpu_.alphaTestRef = value("alphaTestRef", 0.1f);
+    gpu_.isEyeInWater = static_cast<int32_t>(value("isEyeInWater", 0.0f));
+    gpu_.fogMode = static_cast<int32_t>(value("fogMode", 9729.0f));
+    gpu_.worldDay = (in.world_time >= 0) ? (in.world_time / 24000) : 0;
+    gpu_.moonPhase = gpu_.worldDay % 8;
+    gpu_.bedrockLevel = static_cast<int32_t>(value("bedrockLevel", -64.0f));
+    gpu_.heightLimit = static_cast<int32_t>(value("heightLimit", 384.0f));
+    gpu_.logicalHeightLimit = static_cast<int32_t>(value("logicalHeightLimit", 384.0f));
+    gpu_.seaLevel = static_cast<int32_t>(value("seaLevel", 63.0f));
+    gpu_.cloudHeight = value("cloudHeight", 192.0f);
+    gpu_.cloudTime = gpu_.frameTimeCounter * 20.0f;
+    gpu_.hasSkylight = static_cast<int32_t>(value("hasSkylight", 1.0f));
+    gpu_.hasCeiling = static_cast<int32_t>(value("hasCeiling", 0.0f));
+
+    set_value("sunAngle", gpu_.sunAngle);
+    set_value("shadowAngle", gpu_.shadowAngle);
+    set_value("eyeAltitude", gpu_.eyeAltitude);
+    set_value("worldDay", static_cast<float>(gpu_.worldDay));
+    set_value("moonPhase", static_cast<float>(gpu_.moonPhase));
+    set_value("cloudTime", gpu_.cloudTime);
 }
 
 IrisGles::IrisGles() {

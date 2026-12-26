@@ -272,6 +272,9 @@ void run_will_present(id cmdBuf, id<MTLDrawable> drawable) {
             metalrtx_iris::estimate_fog_color(inputs.sky_color, dim, underwater, inputs.fog_color);
         }
 
+        renderer::MetalRenderer::shared().set_dimension(dim);
+        float lkExp = 1.0f, lkBloom = 0.35f, lkSat = 1.12f, lkCon = 1.06f, lkVig = 0.18f;
+        renderer::MetalRenderer::shared().current_look_values(lkExp, lkBloom, lkSat, lkCon, lkVig);
         NSString* stStr = java_pack_status();
         autolog::maybe_dump_frame_stats(
             sFrameIndex,
@@ -285,7 +288,7 @@ void run_will_present(id cmdBuf, id<MTLDrawable> drawable) {
             underwater,
             inputs.camera_pos[0], inputs.camera_pos[1], inputs.camera_pos[2],
             inputs.fog_start, inputs.fog_end,
-            1.0f, 0.35f, 1.12f, 1.06f, 0.18f);
+            lkExp, lkBloom, lkSat, lkCon, lkVig);
         renderer::MetalRenderer::shared().execute_frame_passes(
             static_cast<id<MTLCommandBuffer>>(cmdBuf), tex, inputs);
     } catch (...) {

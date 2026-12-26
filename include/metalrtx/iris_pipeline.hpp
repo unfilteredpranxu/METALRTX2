@@ -41,6 +41,9 @@ struct IrisFiles {
     ShaderOptionStore entity_properties;
 
     bool read_file(const std::string& rel_path, std::string& out) const;
+    /// Reads a shader file preferring the requested dimension folder
+    /// (0 = world0/, 1 = world-1/ Nether, 2 = world1/ End), then root.
+    bool read_file_for_dimension(const std::string& rel_path, int dimension, std::string& out) const;
 };
 
 struct IrisPipelinePlan {
@@ -72,7 +75,8 @@ bool load_iris_pack_directory(const std::string& root_dir, IrisFiles& out_files,
 bool load_iris_pack_zip(const std::string& zip_path, IrisFiles& out_files, std::string& error_out);
 
 /// Builds an IrisPipelinePlan from loaded pack files and properties.
-/// Honors program.<name>.enabled, shadowEntities, shadowBlockEntities.
-IrisPipelinePlan plan_pipeline(const IrisFiles& files);
+/// Honors program.<name>.enabled, shadowEntities, shadowBlockEntities,
+/// and dimension directory selection (0=Overworld/world0, 1=Nether/world-1, 2=End/world1).
+IrisPipelinePlan plan_pipeline(const IrisFiles& files, int dimension = 0);
 
 } // namespace metalrtx_iris

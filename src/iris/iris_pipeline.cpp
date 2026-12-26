@@ -1,6 +1,7 @@
 #include "metalrtx/iris_pipeline.hpp"
 #include "metalrtx/zip_reader.hpp"
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -9,36 +10,64 @@ namespace metalrtx_iris {
 
 namespace fs = std::filesystem;
 
-bool IrisFiles::read_file(const std::string& rel_path, std::string& out) const {
-    auto it = files.find(rel_path);
+namespace {
+bool equals_icase(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const char* dimension_subdir(int dimension) {
+    if (dimension == 1) return "world-1/";
+    if (dimension == 2) return "world1/";
+    return "world0/";
+}
+
+bool find_with_icase(const std::map<std::string, std::string>& files,
+                     const std::string& key,
+                     std::string& out) {
+    auto it = files.find(key);
     if (it != files.end()) {
         out = it->second;
         return true;
     }
-    // Also tolerate leading "shaders/" or missing leading slash.
-    std::string norm = rel_path;
-    while (!norm.empty() && norm.front() == '/') norm.erase(norm.begin());
-    it = files.find(norm);
-    if (it != files.end()) {
-        out = it->second;
-        return true;
-    }
-    if (norm.compare(0, 8, "shaders/") == 0) {
-        norm = norm.substr(8);
-        it = files.find(norm);
-        if (it != files.end()) {
-            out = it->second;
+    for (const auto& kv : files) {
+        if (equals_icase(kv.first, key)) {
+            out = kv.second;
             return true;
         }
     }
-    // Modern Iris packs (BSL, Complementary, Photon, SEUS) store stages under world0/ (Overworld).
-    it = files.find("world0/" + norm);
-    if (it != files.end()) {
-        out = it->second;
+    return false;
+}
+} // namespace
+
+bool IrisFiles::read_file_for_dimension(const std::string& rel_path, int dimension, std::string& out) const {
+    std::string norm = rel_path;
+    while (!norm.empty() && norm.front() == '/') norm.erase(norm.begin());
+    if (norm.compare(0, 8, "shaders/") == 0) {
+        norm = norm.substr(8);
+    }
+    // Check explicit path first if caller passed "world-1/..." or "lib/...".
+    auto exact = files.find(rel_path);
+    if (exact != files.end()) {
+        out = exact->second;
         return true;
     }
-    // Also check case-insensitive match or trailing whitespace inside weird ZIPs.
+    const std::string dim_prefix = dimension_subdir(dimension);
+    if (find_with_icase(files, dim_prefix + norm, out)) return true;
+    if (find_with_icase(files, norm, out)) return true;
+    // Fallback to Overworld directory for shared stage lookups.
+    if (dimension != 0 && find_with_icase(files, "world0/" + norm, out)) return true;
     return false;
+}
+
+bool IrisFiles::read_file(const std::string& rel_path, std::string& out) const {
+    return read_file_for_dimension(rel_path, 0, out);
 }
 
 const StageSpec* IrisPipelinePlan::find_stage(const std::string& name) const {
@@ -177,7 +206,7 @@ bool load_iris_pack_zip(const std::string& zip_path, IrisFiles& out_files, std::
     return true;
 }
 
-IrisPipelinePlan plan_pipeline(const IrisFiles& files) {
+IrisPipelinePlan plan_pipeline(const IrisFiles& files, int dimension) {
     IrisPipelinePlan plan;
     plan.shadow_entities = files.shaders_properties.get_bool("shadowEntities", true);
     plan.shadow_block_entities = files.shaders_properties.get_bool("shadowBlockEntities", true);
@@ -189,9 +218,9 @@ IrisPipelinePlan plan_pipeline(const IrisFiles& files) {
         for (int i = 1; i <= 15; ++i) {
             std::string numbered = std::string(prefix) + std::to_string(i);
             std::string probe;
-            if (files.read_file(numbered + ".fsh", probe) ||
-                files.read_file(numbered + ".csh", probe) ||
-                files.read_file(numbered + ".vsh", probe)) {
+            if (files.read_file_for_dimension(numbered + ".fsh", dimension, probe) ||
+                files.read_file_for_dimension(numbered + ".csh", dimension, probe) ||
+                files.read_file_for_dimension(numbered + ".vsh", dimension, probe)) {
                 auto final_it = std::find(candidate_names.begin(), candidate_names.end(), "final");
                 if (final_it != candidate_names.end()) {
                     candidate_names.insert(final_it, numbered);
@@ -240,11 +269,11 @@ IrisPipelinePlan plan_pipeline(const IrisFiles& files) {
         spec.phase = classify_stage_phase(name);
 
         bool has_any = false;
-        if (files.read_file(name + ".vsh", spec.vertex_source)) has_any = true;
-        if (files.read_file(name + ".fsh", spec.fragment_source)) has_any = true;
-        if (files.read_file(name + ".csh", spec.compute_source)) has_any = true;
-        if (files.read_file(name + ".tcs", spec.tess_control_source)) has_any = true;
-        if (files.read_file(name + ".tes", spec.tess_eval_source)) has_any = true;
+        if (files.read_file_for_dimension(name + ".vsh", dimension, spec.vertex_source)) has_any = true;
+        if (files.read_file_for_dimension(name + ".fsh", dimension, spec.fragment_source)) has_any = true;
+        if (files.read_file_for_dimension(name + ".csh", dimension, spec.compute_source)) has_any = true;
+        if (files.read_file_for_dimension(name + ".tcs", dimension, spec.tess_control_source)) has_any = true;
+        if (files.read_file_for_dimension(name + ".tes", dimension, spec.tess_eval_source)) has_any = true;
 
         if (!has_any) continue;
 

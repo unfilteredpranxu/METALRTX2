@@ -84,6 +84,14 @@ bool read_zip_entries(const std::string& zip_path,
 
     uint16_t entry_count = read_u16(&buf[eocd + 10]);
     uint32_t cd_offset = read_u32(&buf[eocd + 16]);
+    if (cd_offset == 0xFFFFFFFFu || entry_count == 0xFFFFu) {
+        error_out = "Zip64 archives are not supported: " + zip_path;
+        return false;
+    }
+    if (static_cast<size_t>(cd_offset) >= buf.size()) {
+        error_out = "Invalid central directory offset in zip: " + zip_path;
+        return false;
+    }
     size_t pos = cd_offset;
 
     for (uint16_t idx = 0; idx < entry_count; ++idx) {
@@ -111,6 +119,11 @@ bool read_zip_entries(const std::string& zip_path,
         pos += 46 + name_len + extra_len + comment_len;
 
         if (name.empty() || name.back() == '/') continue; // directory entry
+        if (name.rfind("__MACOSX/", 0) == 0 || name.find("/__MACOSX/") != std::string::npos ||
+            name == ".DS_Store" ||
+            (name.size() >= 10 && name.compare(name.size() - 10, 10, "/.DS_Store") == 0)) {
+            continue; // skip macOS finder metadata
+        }
         if (lfh_offset + 30 > buf.size() || read_u32(&buf[lfh_offset]) != 0x04034b50u) {
             error_out = "Invalid local file header for: " + name;
             return false;
@@ -133,7 +146,9 @@ bool read_zip_entries(const std::string& zip_path,
         if (method == 0) {
             content.assign(reinterpret_cast<const char*>(&buf[data_off]), comp_size);
         } else if (method == 8) {
-            if (!inflate_deflate(&buf[data_off], comp_size, uncomp_size, content)) {
+            if (comp_size == 0 && uncomp_size == 0) {
+                content.clear();
+            } else if (!inflate_deflate(&buf[data_off], comp_size, uncomp_size, content)) {
                 error_out = "Failed inflating zip entry: " + name;
                 return false;
             }

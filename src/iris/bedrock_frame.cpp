@@ -300,4 +300,20 @@ bool is_bedrock_primary_sampler(const std::string& sampler_name) {
            sampler_name == "s_GlintTexture";
 }
 
+bool is_perspective_projection(const float proj[16]) {
+    if (!proj) return false;
+    return std::fabs(proj[11] + 1.0f) < 0.001f &&
+           std::fabs(proj[15]) < 0.001f &&
+           proj[0] > 0.0f &&
+           proj[5] > 0.0f;
+}
+
+bool is_same_matrix(const float a[16], const float b[16], float eps) {
+    if (!a || !b) return false;
+    for (int i = 0; i < 16; ++i) {
+        if (std::fabs(a[i] - b[i]) > eps) return false;
+    }
+    return true;
+}
+
 } // namespace metalrtx_iris

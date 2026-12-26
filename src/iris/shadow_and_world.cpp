@@ -195,4 +195,73 @@ bool matches_block_state_rule(const std::string& prop_key,
     return expected_val == actual_val;
 }
 
+const std::vector<std::string>& canonical_block_state_keys() {
+    static const std::vector<std::string> kKeys = {
+        "active",
+        "berries",
+        "candles",
+        "charges",
+        "compare",
+        "creaking_heart_state",
+        "extended",
+        "half",
+        "hanging",
+        "layers",
+        "moisture",
+        "ominous",
+        "pickles",
+        "power",
+        "powered",
+        "sculk_sensor_phase",
+        "shrieking",
+        "snowy",
+        "thickness",
+        "trial_spawner_state",
+        "triggered",
+        "uprooted",
+        "vault_state",
+        "waiting_for_players",
+        "waterlogged",
+    };
+    return kKeys;
+}
+
+bool is_known_block_state_key(const std::string& key) {
+    const auto& keys = canonical_block_state_keys();
+    return std::binary_search(keys.begin(), keys.end(), key);
+}
+
+bool matches_block_state_rule_list(const std::string& rules,
+                                   const std::vector<std::pair<std::string, std::string>>& actual_props) {
+    size_t i = 0;
+    bool saw_rule = false;
+    while (i < rules.size()) {
+        while (i < rules.size() && (rules[i] == ' ' || rules[i] == '\t' || rules[i] == ':' || rules[i] == ',')) {
+            ++i;
+        }
+        if (i >= rules.size()) break;
+        size_t end = i;
+        while (end < rules.size() && rules[end] != ' ' && rules[end] != '\t' &&
+               rules[end] != ':' && rules[end] != ',') {
+            ++end;
+        }
+        std::string token = rules.substr(i, end - i);
+        i = end;
+        size_t eq = token.find('=');
+        if (eq == std::string::npos || eq == 0) continue;
+        std::string k = token.substr(0, eq);
+        std::string expected = token.substr(eq + 1);
+        saw_rule = true;
+        bool matched = false;
+        for (const auto& kv : actual_props) {
+            if (kv.first == k && matches_block_state_rule(k, expected, kv.second)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return false;
+    }
+    return saw_rule;
+}
+
 } // namespace metalrtx_iris

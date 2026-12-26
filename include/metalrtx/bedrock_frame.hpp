@@ -100,4 +100,11 @@ uint32_t classify_bedrock_symbol(const std::string& symbol);
 /// Returns true if a sampler name is a primary color/material texture slot in Bedrock.
 bool is_bedrock_primary_sampler(const std::string& sampler_name);
 
+/// Filters out orthographic / UI / HUD projection matrices so only true 3D
+/// perspective camera matrices update live frame state (from camera_lens).
+bool is_perspective_projection(const float proj[16]);
+
+/// Compares two column-major 4x4 matrices element-wise within tolerance.
+bool is_same_matrix(const float a[16], const float b[16], float eps = 1e-4f);
+
 } // namespace metalrtx_iris

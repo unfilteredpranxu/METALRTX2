@@ -52,6 +52,34 @@ struct alignas(16) IrisFrameUniforms {
     // Rain camera/cell split using floor() so negative X/Y/Z coordinates stay in [0, 1)
     float rainCamera[4]; // (fracX, fracY, fracZ, wrappedTicks)
     float rainCell[4];   // (floorX, floorY, floorZ, rainStrength)
+
+    // Extended Iris 1.7+ camera, celestial, and world metadata uniforms
+    float cameraPositionFract[4];
+    float previousCameraPositionFract[4];
+    int32_t cameraPositionInt[4];
+    int32_t previousCameraPositionInt[4];
+    float playerLookVector[4];
+    float playerBodyVector[4];
+
+    float sunAngle;
+    float shadowAngle;
+    float eyeAltitude;
+    float alphaTestRef;
+
+    int32_t isEyeInWater;
+    int32_t fogMode;
+    int32_t worldDay;
+    int32_t moonPhase;
+
+    int32_t bedrockLevel;
+    int32_t heightLimit;
+    int32_t logicalHeightLimit;
+    int32_t seaLevel;
+
+    float cloudHeight;
+    float cloudTime;
+    int32_t hasSkylight;
+    int32_t hasCeiling;
 };
 
 static_assert(sizeof(IrisFrameUniforms) % 16 == 0, "IrisFrameUniforms must be 16-byte aligned");

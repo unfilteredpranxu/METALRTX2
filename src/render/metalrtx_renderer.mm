@@ -315,6 +315,46 @@ void ensure_postprocess(id<MTLDevice> device, NSUInteger w, NSUInteger h, MTLPix
     }
 }
 
+struct CachedLookValues {
+    float exposure = 1.0f;
+    float bloom = 0.35f;
+    float saturation = 1.12f;
+    float contrast = 1.06f;
+    float vignette = 0.18f;
+    int32_t autoExp = 1;
+    int32_t tonemap = 1;
+    bool initialized = false;
+    bool dirty = true;
+};
+
+CachedLookValues& cached_look_ref() {
+    static CachedLookValues sLook;
+    if (!sLook.initialized) {
+        sLook.initialized = true;
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSUserDefaultsDidChangeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification* /*note*/) {
+                        sLook.dirty = true;
+                    }];
+    }
+    if (sLook.dirty) {
+        sLook.dirty = false;
+        NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+        sLook.exposure = [defaults objectForKey:@"metalrtx_exposure"] ? [defaults floatForKey:@"metalrtx_exposure"] : 1.0f;
+        sLook.bloom = [defaults objectForKey:@"metalrtx_bloom_strength"] ? [defaults floatForKey:@"metalrtx_bloom_strength"] : 0.35f;
+        sLook.saturation = [defaults objectForKey:@"metalrtx_saturation"] ? [defaults floatForKey:@"metalrtx_saturation"] : 1.12f;
+        sLook.contrast = [defaults objectForKey:@"metalrtx_contrast"] ? [defaults floatForKey:@"metalrtx_contrast"] : 1.06f;
+        sLook.vignette = [defaults objectForKey:@"metalrtx_vignette"] ? [defaults floatForKey:@"metalrtx_vignette"] : 0.18f;
+        sLook.autoExp = ([defaults objectForKey:@"metalrtx_auto_exposure"] != nil)
+            ? ([defaults boolForKey:@"metalrtx_auto_exposure"] ? 1 : 0) : 1;
+        sLook.tonemap = ([defaults objectForKey:@"metalrtx_tonemap"] != nil)
+            ? static_cast<int32_t>([defaults integerForKey:@"metalrtx_tonemap"]) : 1;
+    }
+    return sLook;
+}
+
 void run_postprocess(id<MTLDevice> device,
                      id<MTLCommandBuffer> cmd,
                      id<MTLTexture> drawableTex) {
@@ -348,40 +388,7 @@ void run_postprocess(id<MTLDevice> device,
 
     // Cache NSUserDefaults look settings in memory and refresh only when changed
     // (eliminates per-frame CFPrefsSearchListSource lookups seen in live iPad logs).
-    static struct CachedLook {
-        float exposure = 1.0f;
-        float bloom = 0.35f;
-        float saturation = 1.12f;
-        float contrast = 1.06f;
-        float vignette = 0.18f;
-        int32_t autoExp = 1;
-        int32_t tonemap = 1;
-        bool initialized = false;
-        bool dirty = true;
-    } sLook;
-    if (!sLook.initialized) {
-        sLook.initialized = true;
-        [[NSNotificationCenter defaultCenter]
-            addObserverForName:NSUserDefaultsDidChangeNotification
-                        object:nil
-                         queue:nil
-                    usingBlock:^(NSNotification* /*note*/) {
-                        sLook.dirty = true;
-                    }];
-    }
-    if (sLook.dirty) {
-        sLook.dirty = false;
-        NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
-        sLook.exposure = [defaults objectForKey:@"metalrtx_exposure"] ? [defaults floatForKey:@"metalrtx_exposure"] : 1.0f;
-        sLook.bloom = [defaults objectForKey:@"metalrtx_bloom_strength"] ? [defaults floatForKey:@"metalrtx_bloom_strength"] : 0.35f;
-        sLook.saturation = [defaults objectForKey:@"metalrtx_saturation"] ? [defaults floatForKey:@"metalrtx_saturation"] : 1.12f;
-        sLook.contrast = [defaults objectForKey:@"metalrtx_contrast"] ? [defaults floatForKey:@"metalrtx_contrast"] : 1.06f;
-        sLook.vignette = [defaults objectForKey:@"metalrtx_vignette"] ? [defaults floatForKey:@"metalrtx_vignette"] : 0.18f;
-        sLook.autoExp = ([defaults objectForKey:@"metalrtx_auto_exposure"] != nil)
-            ? ([defaults boolForKey:@"metalrtx_auto_exposure"] ? 1 : 0) : 1;
-        sLook.tonemap = ([defaults objectForKey:@"metalrtx_tonemap"] != nil)
-            ? static_cast<int32_t>([defaults integerForKey:@"metalrtx_tonemap"]) : 1;
-    }
+    const CachedLookValues& sLook = cached_look_ref();
 
     PostLook look{};
     look.tint[0] = 1.0f; look.tint[1] = 1.0f; look.tint[2] = 1.0f;
@@ -520,6 +527,8 @@ void MetalRenderer::set_device(id<MTLDevice> device) {
     for (int i = 0; i < 3; ++i) {
         uniform_ring_[i] = [device_ newBufferWithLength:sizeof(metalrtx_iris::IrisFrameUniforms)
                                                 options:MTLResourceStorageModeShared];
+        plain_uniform_ring_[i] = [device_ newBufferWithLength:4096
+                                                      options:MTLResourceStorageModeShared];
     }
 }
 
@@ -527,26 +536,33 @@ void MetalRenderer::configure_plan(const metalrtx_iris::IrisPipelinePlan& plan) 
     std::lock_guard<std::mutex> lock(state_mutex_);
     gles_.configure(plan);
     has_pack_files_ = false;
+    world_diagnostics_logged_ = false;
     pack_files_ = metalrtx_iris::IrisFiles{};
+    option_overrides_.clear();
     shadow_res_ = plan.directives.shadow_map_resolution;
     width_ = 0;
     height_ = 0;
     translated_pass_cache_.clear();
+    translated_world_cache_.clear();
     if (pipeline_cache_) {
         [pipeline_cache_ removeAllObjects];
     }
 }
 
 void MetalRenderer::configure_plan(const metalrtx_iris::IrisPipelinePlan& plan,
-                                   const metalrtx_iris::IrisFiles& files) {
+                                   const metalrtx_iris::IrisFiles& files,
+                                   const std::map<std::string, std::string>& option_overrides) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     gles_.configure(plan);
     pack_files_ = files;
+    option_overrides_ = option_overrides;
     has_pack_files_ = true;
+    world_diagnostics_logged_ = false;
     shadow_res_ = plan.directives.shadow_map_resolution;
     width_ = 0;
     height_ = 0;
     translated_pass_cache_.clear();
+    translated_world_cache_.clear();
     if (pipeline_cache_) {
         [pipeline_cache_ removeAllObjects];
     }
@@ -555,6 +571,34 @@ void MetalRenderer::configure_plan(const metalrtx_iris::IrisPipelinePlan& plan,
 void MetalRenderer::set_scene_depth(id<MTLTexture> depth_tex) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     last_scene_depth_ = depth_tex;
+}
+
+void MetalRenderer::set_dimension(int dimension) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (dimension < 0 || dimension > 2 || dimension == current_dimension_) return;
+    current_dimension_ = dimension;
+    if (!has_pack_files_) return;
+    auto replanned = metalrtx_iris::plan_pipeline(pack_files_, dimension);
+    gles_.configure(replanned);
+    shadow_res_ = replanned.directives.shadow_map_resolution;
+    width_ = 0;
+    height_ = 0;
+    translated_pass_cache_.clear();
+    if (pipeline_cache_) {
+        [pipeline_cache_ removeAllObjects];
+    }
+    autolog::log_line("DIM", "Switched Iris pipeline to dimension=" + std::to_string(dimension) +
+                             " stages=" + std::to_string(replanned.stages.size()));
+}
+
+void MetalRenderer::current_look_values(float& exposure, float& bloom, float& saturation,
+                                        float& contrast, float& vignette) const {
+    const CachedLookValues& lk = cached_look_ref();
+    exposure = lk.exposure;
+    bloom = lk.bloom;
+    saturation = lk.saturation;
+    contrast = lk.contrast;
+    vignette = lk.vignette;
 }
 
 void MetalRenderer::ensure_noise_and_sampler() {
@@ -583,6 +627,78 @@ void MetalRenderer::ensure_noise_and_sampler() {
                      withBytes:pixels.data()
                    bytesPerRow:kSize * 4];
             noisetex_ = tex;
+        }
+    }
+    auto make_1x1 = [&](uint8_t r, uint8_t g, uint8_t b, uint8_t a) -> id<MTLTexture> {
+        MTLTextureDescriptor* td = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> t = [device_ newTextureWithDescriptor:td];
+        if (t) {
+            uint8_t px[4] = { r, g, b, a };
+            [t replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:px bytesPerRow:4];
+        }
+        return t;
+    };
+    if (!flat_normal_tex_) flat_normal_tex_ = make_1x1(128, 128, 255, 255);
+    if (!default_spec_tex_) default_spec_tex_ = make_1x1(0, 0, 0, 0);
+    if (!lightmap_tex_) lightmap_tex_ = make_1x1(240, 240, 240, 255);
+    if (!white_tex_) white_tex_ = make_1x1(255, 255, 255, 255);
+    if (!shadowcolor_[0]) shadowcolor_[0] = make_1x1(255, 255, 255, 255);
+    if (!shadowcolor_[1]) shadowcolor_[1] = make_1x1(255, 255, 255, 255);
+}
+
+void MetalRenderer::prewarm_world_stage_diagnostics_locked() {
+    if (world_diagnostics_logged_ || !has_pack_files_) return;
+    world_diagnostics_logged_ = true;
+    static const char* kWorldStages[] = {
+        "shadow", "gbuffers_skybasic", "gbuffers_terrain",
+        "gbuffers_water", "gbuffers_entities", "gbuffers_weather",
+    };
+    for (const char* sname : kWorldStages) {
+        const auto* spec = gles_.plan().find_stage(sname);
+        if (!spec || spec->vertex_source.empty() || spec->fragment_source.empty()) continue;
+        try {
+            metalrtx_iris::GlslPreprocessor vpp;
+            metalrtx_iris::configure_iris_preprocessor(vpp, pack_files_, option_overrides_);
+            metalrtx_iris::TranslatedShader vert;
+            std::string verr;
+            if (!metalrtx_iris::translate_iris_shader(
+                    spec->vertex_source, metalrtx_iris::ShaderStage::Vertex,
+                    spec->name + ".vsh", vpp, vert, verr) || !vert.used_spirv_cross) {
+                autolog::log_line("IRIS_WORLD_VERR", spec->name + ".vsh: " + (verr.empty() ? "no MSL" : verr));
+                continue;
+            }
+            std::map<std::string, uint32_t> locMap;
+            for (const auto& v : vert.varyings) locMap[v.name] = v.location;
+            metalrtx_iris::GlslPreprocessor fpp;
+            metalrtx_iris::configure_iris_preprocessor(fpp, pack_files_, option_overrides_);
+            metalrtx_iris::TranslatedShader frag;
+            std::string ferr;
+            if (!metalrtx_iris::translate_iris_shader(
+                    spec->fragment_source, metalrtx_iris::ShaderStage::Fragment,
+                    spec->name + ".fsh", fpp, frag, ferr, &locMap) || !frag.used_spirv_cross) {
+                autolog::log_line("IRIS_WORLD_FERR", spec->name + ".fsh: " + (ferr.empty() ? "no MSL" : ferr));
+                continue;
+            }
+            CachedIrisPassProgram wp;
+            wp.vertex_msl = metalrtx_iris::metal_share_samplers(vert.metal_msl_source, 16);
+            wp.fragment_msl = metalrtx_iris::metal_share_samplers(frag.metal_msl_source, 16);
+            wp.sampler_bindings = std::move(frag.sampler_bindings);
+            wp.plain_uniform_fields = std::move(frag.plain_uniform_fields);
+            wp.plain_uniform_size = frag.plain_uniform_size;
+            wp.has_plain_uniforms = frag.has_plain_uniforms;
+            wp.iris_ubo_slot = metalrtx_iris::find_msl_uniform_buffer_slot(wp.fragment_msl, "MLIrisUniforms");
+            wp.plain_ubo_slot = metalrtx_iris::find_msl_uniform_buffer_slot(wp.fragment_msl, "MLPlainUniforms");
+            wp.valid = true;
+            translated_world_cache_[spec->name] = std::move(wp);
+            autolog::log_line("IRIS_WORLD_OK", spec->name + " (" +
+                              std::to_string(locMap.size()) + " matched varyings)");
+        } catch (const std::exception& ex) {
+            autolog::log_line("IRIS_WORLD_EXC", std::string(sname) + ": " + ex.what());
+        } catch (...) {
+            autolog::log_line("IRIS_WORLD_EXC", std::string(sname) + ": unknown exception");
         }
     }
 }
@@ -785,8 +901,11 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
 
     ensure_targets(drawable_texture.width, drawable_texture.height);
     ensure_noise_and_sampler();
+    prewarm_world_stage_diagnostics_locked();
     gles_.uniforms().update_frame(inputs);
-    id<MTLBuffer> ubuf = uniform_ring_[frame_slot_];
+    const NSUInteger slotIdx = frame_slot_;
+    id<MTLBuffer> ubuf = uniform_ring_[slotIdx];
+    id<MTLBuffer> pbuf = plain_uniform_ring_[slotIdx];
     frame_slot_ = (frame_slot_ + 1) % 3;
     if (ubuf) {
         std::memcpy(ubuf.contents, &gles_.uniforms().gpu_uniforms(), sizeof(metalrtx_iris::IrisFrameUniforms));
@@ -827,7 +946,7 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
             try {
                 metalrtx_iris::GlslPreprocessor pp;
                 if (has_pack_files_) {
-                    metalrtx_iris::configure_iris_preprocessor(pp, pack_files_);
+                    metalrtx_iris::configure_iris_preprocessor(pp, pack_files_, option_overrides_);
                 }
                 metalrtx_iris::TranslatedShader frag;
                 std::string err;
@@ -840,10 +959,16 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
                     prog.vertex_msl = std::move(frag.fullscreen_vert_msl);
                     prog.fragment_msl = metalrtx_iris::metal_share_samplers(frag.metal_msl_source, 16);
                     prog.sampler_bindings = std::move(frag.sampler_bindings);
+                    prog.plain_uniform_fields = std::move(frag.plain_uniform_fields);
+                    prog.plain_uniform_size = frag.plain_uniform_size;
+                    prog.has_plain_uniforms = frag.has_plain_uniforms;
+                    prog.iris_ubo_slot = metalrtx_iris::find_msl_uniform_buffer_slot(prog.fragment_msl, "MLIrisUniforms");
+                    prog.plain_ubo_slot = metalrtx_iris::find_msl_uniform_buffer_slot(prog.fragment_msl, "MLPlainUniforms");
                     prog.valid = true;
                     autolog::log_line("IRIS_OK", spec->name + ".fsh -> " +
                                       std::to_string(prog.fragment_msl.size()) + "B MSL, " +
-                                      std::to_string(prog.sampler_bindings.size()) + " samplers");
+                                      std::to_string(prog.sampler_bindings.size()) + " samplers, " +
+                                      std::to_string(prog.plain_uniform_fields.size()) + " plain uniforms");
                 } else {
                     autolog::log_line("IRIS_ERR", spec->name + ".fsh: " +
                                       (err.empty() ? "no SPIRV-Cross output" : err));
@@ -899,7 +1024,36 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
         id<MTLRenderCommandEncoder> enc = [command_buffer renderCommandEncoderWithDescriptor:rpd];
         if (!enc) continue;
         [enc setRenderPipelineState:pso];
-        if (ubuf) [enc setFragmentBuffer:ubuf offset:0 atIndex:0];
+        if (ubuf && prog.iris_ubo_slot >= 0 && prog.iris_ubo_slot < 31) {
+            [enc setFragmentBuffer:ubuf offset:0 atIndex:static_cast<NSUInteger>(prog.iris_ubo_slot)];
+        }
+        if (prog.has_plain_uniforms && prog.plain_ubo_slot >= 0 && prog.plain_ubo_slot < 31 &&
+            prog.plain_uniform_size <= 4096u) {
+            std::vector<uint8_t> plainBytes;
+            metalrtx_iris::fill_plain_uniform_buffer(
+                prog.plain_uniform_fields,
+                prog.plain_uniform_size,
+                gles_.uniforms().all_values(),
+                plainBytes);
+            if (!plainBytes.empty() && plainBytes.size() <= 4096u) {
+                // Inline bytes snapshot avoids CPU/GPU overwrites across multiple passes per frame.
+                [enc setFragmentBytes:plainBytes.data()
+                               length:plainBytes.size()
+                              atIndex:static_cast<NSUInteger>(prog.plain_ubo_slot)];
+            }
+        } else if (prog.has_plain_uniforms && pbuf && prog.plain_ubo_slot >= 0 && prog.plain_ubo_slot < 31 &&
+                   prog.plain_uniform_size <= pbuf.length) {
+            std::vector<uint8_t> plainBytes;
+            metalrtx_iris::fill_plain_uniform_buffer(
+                prog.plain_uniform_fields,
+                prog.plain_uniform_size,
+                gles_.uniforms().all_values(),
+                plainBytes);
+            if (plainBytes.size() <= pbuf.length) {
+                std::memcpy(pbuf.contents, plainBytes.data(), plainBytes.size());
+                [enc setFragmentBuffer:pbuf offset:0 atIndex:static_cast<NSUInteger>(prog.plain_ubo_slot)];
+            }
+        }
         if (linear_repeat_sampler_) {
             for (NSUInteger s = 0; s < 16; ++s) {
                 [enc setFragmentSamplerState:linear_repeat_sampler_ atIndex:s];
@@ -918,11 +1072,23 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
                 case metalrtx_iris::SamplerSemantic::Shadowtex:
                     tex = shadowtex(sb.index);
                     break;
+                case metalrtx_iris::SamplerSemantic::Shadowcolor:
+                    tex = (sb.index >= 0 && sb.index < 2) ? shadowcolor_[sb.index] : white_tex_;
+                    break;
                 case metalrtx_iris::SamplerSemantic::Noisetex:
                     tex = noisetex_;
                     break;
+                case metalrtx_iris::SamplerSemantic::Lightmap:
+                    tex = lightmap_tex_;
+                    break;
+                case metalrtx_iris::SamplerSemantic::Normals:
+                    tex = flat_normal_tex_;
+                    break;
+                case metalrtx_iris::SamplerSemantic::Specular:
+                    tex = default_spec_tex_;
+                    break;
                 default:
-                    tex = colortex(0, false);
+                    tex = colortex(0, false) ?: white_tex_;
                     break;
             }
             if (tex) [enc setFragmentTexture:tex atIndex:sb.binding];

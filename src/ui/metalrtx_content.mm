@@ -153,6 +153,38 @@ NSArray<NSString*>* list_installed_packs();
                 }];
                 [optRow addArrangedSubview:sw];
                 [_stack addArrangedSubview:optRow];
+            } else if ([kind isEqualToString:@"steps"] || [kind isEqualToString:@"choice"]) {
+                NSArray<NSString*>* choices = [parts[5] componentsSeparatedByString:@","];
+                if (choices.count > 1) {
+                    NSInteger curIdx = [parts[3] integerValue];
+                    if (curIdx < 0 || curIdx >= (NSInteger)choices.count) curIdx = 0;
+                    UIStackView* optRow = [[UIStackView alloc] init];
+                    optRow.axis = UILayoutConstraintAxisHorizontal;
+                    optRow.alignment = UIStackViewAlignmentCenter;
+                    optRow.spacing = 8.0;
+                    [optRow addArrangedSubview:metalrtx::theme::text(label, metalrtx::theme::Type::Caption)];
+                    MetalRTXPressable* chip = [[MetalRTXPressable alloc] initWithFrame:CGRectZero];
+                    chip.backgroundColor = metalrtx::theme::surface_highest();
+                    chip.layer.cornerRadius = 10.0;
+                    UILabel* valLbl = metalrtx::theme::text(choices[curIdx], metalrtx::theme::Type::Caption);
+                    valLbl.translatesAutoresizingMaskIntoConstraints = NO;
+                    valLbl.userInteractionEnabled = NO;
+                    [chip addSubview:valLbl];
+                    [NSLayoutConstraint activateConstraints:@[
+                        [valLbl.topAnchor constraintEqualToAnchor:chip.topAnchor constant:6.0],
+                        [valLbl.bottomAnchor constraintEqualToAnchor:chip.bottomAnchor constant:-6.0],
+                        [valLbl.leadingAnchor constraintEqualToAnchor:chip.leadingAnchor constant:10.0],
+                        [valLbl.trailingAnchor constraintEqualToAnchor:chip.trailingAnchor constant:-10.0],
+                    ]];
+                    __block NSInteger blockIdx = curIdx;
+                    [chip setTapHandler:^{
+                        blockIdx = (blockIdx + 1) % (NSInteger)choices.count;
+                        valLbl.text = choices[blockIdx];
+                        metalrtx::java_pack_set_option(optId, static_cast<float>(blockIdx));
+                    }];
+                    [optRow addArrangedSubview:chip];
+                    [_stack addArrangedSubview:optRow];
+                }
             }
         }
         MetalRTXPressable* applyBtn = [[MetalRTXPressable alloc] initWithFrame:CGRectZero];
@@ -232,6 +264,41 @@ NSArray<NSString*>* list_installed_packs();
     }];
     [aeRow addArrangedSubview:aeSw];
     [_stack addArrangedSubview:aeRow];
+
+    NSArray<NSString*>* tonemapNames = @[ @"Reinhard", @"ACES", @"AgX", @"PBR Neutral" ];
+    __block NSInteger tmIdx = ([defaults objectForKey:@"metalrtx_tonemap"] != nil)
+        ? [defaults integerForKey:@"metalrtx_tonemap"] : 1;
+    if (tmIdx < 0 || tmIdx >= (NSInteger)tonemapNames.count) tmIdx = 1;
+    UIStackView* tmRow = [[UIStackView alloc] init];
+    tmRow.axis = UILayoutConstraintAxisHorizontal;
+    tmRow.alignment = UIStackViewAlignmentCenter;
+    [tmRow addArrangedSubview:metalrtx::theme::text(@"Tonemapper", metalrtx::theme::Type::Body)];
+    MetalRTXPressable* tmChip = [[MetalRTXPressable alloc] initWithFrame:CGRectZero];
+    tmChip.backgroundColor = metalrtx::theme::surface_highest();
+    tmChip.layer.cornerRadius = 10.0;
+    UILabel* tmLbl = metalrtx::theme::text(tonemapNames[tmIdx], metalrtx::theme::Type::Caption);
+    tmLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    tmLbl.userInteractionEnabled = NO;
+    [tmChip addSubview:tmLbl];
+    [NSLayoutConstraint activateConstraints:@[
+        [tmLbl.topAnchor constraintEqualToAnchor:tmChip.topAnchor constant:6.0],
+        [tmLbl.bottomAnchor constraintEqualToAnchor:tmChip.bottomAnchor constant:-6.0],
+        [tmLbl.leadingAnchor constraintEqualToAnchor:tmChip.leadingAnchor constant:10.0],
+        [tmLbl.trailingAnchor constraintEqualToAnchor:tmChip.trailingAnchor constant:-10.0],
+    ]];
+    [tmChip setTapHandler:^{
+        tmIdx = (tmIdx + 1) % (NSInteger)tonemapNames.count;
+        tmLbl.text = tonemapNames[tmIdx];
+        [[NSUserDefaults standardUserDefaults] setInteger:tmIdx forKey:@"metalrtx_tonemap"];
+    }];
+    [tmRow addArrangedSubview:tmChip];
+    [_stack addArrangedSubview:tmRow];
+
+    UILabel* logNote = metalrtx::theme::text(
+        @"Logs: Documents/MetalRTX/logs/metalrtx_latest.log",
+        metalrtx::theme::Type::Caption);
+    logNote.numberOfLines = 0;
+    [_stack addArrangedSubview:logNote];
 }
 
 - (void)resetGroup {}
@@ -246,6 +313,7 @@ NSArray<NSString*>* list_installed_packs();
     [defaults removeObjectForKey:@"metalrtx_contrast"];
     [defaults removeObjectForKey:@"metalrtx_vignette"];
     [defaults removeObjectForKey:@"metalrtx_auto_exposure"];
+    [defaults removeObjectForKey:@"metalrtx_tonemap"];
     [defaults removeObjectForKey:@"metalrtx_ao_strength"];
     [self refresh];
 }

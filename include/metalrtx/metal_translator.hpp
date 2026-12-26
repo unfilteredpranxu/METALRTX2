@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,18 @@ struct PackedUniformBlock {
 /// named MLPlainUniforms so glslang (Vulkan/SPIR-V rules) accepts them cleanly.
 PackedUniformBlock pack_loose_uniforms_to_std140(const std::string& glsl_source,
                                                  uint32_t binding_index = 1);
+
+/// Populates a zero-initialized std140 byte buffer matching MLPlainUniforms layout
+/// from Iris scalar uniform values (safe identity defaults for missing matrices).
+void fill_plain_uniform_buffer(const std::vector<PlainUniformField>& fields,
+                               uint32_t total_size,
+                               const std::map<std::string, float>& values,
+                               std::vector<uint8_t>& out_bytes);
+
+/// Scans SPIRV-Cross generated MSL for the exact [[buffer(N)]] slot assigned to
+/// a named uniform struct (e.g. "MLIrisUniforms" or "MLPlainUniforms"), returning
+/// -1 if the shader does not reference that block.
+int find_msl_uniform_buffer_slot(const std::string& msl_source, const std::string& block_name);
 
 /// Deduplicates/shares MSL sampler parameters so iOS Metal never exceeds its
 /// 16-sampler hardware limit per shader stage.

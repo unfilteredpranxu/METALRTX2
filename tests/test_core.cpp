@@ -16,10 +16,12 @@
 #include "metalrtx/rain_fix.hpp"
 #include "metalrtx/shader_options.hpp"
 #include "metalrtx/shadow_and_world.hpp"
+#include "metalrtx/world_replay.hpp"
 #include "metalrtx/zip_reader.hpp"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -757,6 +759,264 @@ void test_milestone9_shadow_noise_and_ping_pong() {
     assert(metalrtx_iris::matches_block_state_rule("layers", "*", "4"));
 }
 
+void test_milestone10_uniforms_lens_options_and_replay() {
+    // 1. Extended Iris 1.7+ uniforms & defaults
+    metalrtx_iris::IrisUniforms u;
+    assert(approx(u.value("bedrockLevel"), -64.0f));
+    assert(approx(u.value("heightLimit"), 384.0f));
+    assert(approx(u.value("seaLevel"), 63.0f));
+    assert(approx(u.value("cloudHeight"), 192.0f));
+    assert(approx(u.value("alphaTestRef"), 0.1f));
+    assert(approx(u.value("fogMode"), 9729.0f));
+    metalrtx_iris::FrameInputs fi{};
+    metalrtx_windows::mat4_identity(fi.model_view);
+    metalrtx_windows::mat4_identity(fi.projection);
+    metalrtx_windows::mat4_identity(fi.shadow_model_view);
+    metalrtx_windows::mat4_identity(fi.shadow_projection);
+    fi.camera_pos[0] = -1.25f; fi.camera_pos[1] = 72.5f; fi.camera_pos[2] = 3.75f;
+    fi.world_time = 24000 + 6000; // day 1, noon
+    u.update_frame(fi);
+    const auto& g = u.gpu_uniforms();
+    assert(g.worldDay == 1 && g.moonPhase == 1);
+    assert(g.cameraPositionInt[0] == -2 && approx(g.cameraPositionFract[0], 0.75f));
+    assert(approx(g.eyeAltitude, 72.5f));
+    assert(approx(g.playerLookVector[2], -1.0f));
+
+    // 2. camera_lens perspective vs orthographic filter
+    float persp[16]{};
+    persp[0] = 1.2f; persp[5] = 1.6f; persp[10] = -1.001f; persp[11] = -1.0f; persp[14] = -0.1f;
+    float ortho[16]{};
+    metalrtx_windows::mat4_identity(ortho);
+    assert(metalrtx_iris::is_perspective_projection(persp));
+    assert(!metalrtx_iris::is_perspective_projection(ortho));
+    assert(metalrtx_iris::is_same_matrix(persp, persp));
+    assert(!metalrtx_iris::is_same_matrix(persp, ortho));
+
+    // 3. Dimension-aware shader lookup (world-1 Nether / world1 End)
+    metalrtx_iris::IrisFiles files;
+    files.files["world0/final.fsh"] = "#version 120\nvoid main(){gl_FragColor=vec4(0,1,0,1);}\n";
+    files.files["world-1/final.fsh"] = "#version 120\nvoid main(){gl_FragColor=vec4(1,0,0,1);}\n";
+    files.files["world1/final.fsh"] = "#version 120\nvoid main(){gl_FragColor=vec4(0,0,1,1);}\n";
+    auto p0 = metalrtx_iris::plan_pipeline(files, 0);
+    auto p1 = metalrtx_iris::plan_pipeline(files, 1);
+    auto p2 = metalrtx_iris::plan_pipeline(files, 2);
+    assert(p0.find_stage("final")->fragment_source.find("0,1,0") != std::string::npos);
+    assert(p1.find_stage("final")->fragment_source.find("1,0,0") != std::string::npos);
+    assert(p2.find_stage("final")->fragment_source.find("0,0,1") != std::string::npos);
+
+    // 4. Pack-option macro override injection & expanded GLSL built-ins
+    metalrtx_iris::GlslPreprocessor pp;
+    std::map<std::string, std::string> ov = { { "BLOOM_OFF", "false" }, { "EXPOSURE_VAL", "2.5" } };
+    pp.define("BLOOM_OFF", "1");
+    metalrtx_iris::configure_iris_preprocessor(pp, files, ov);
+    assert(!pp.is_defined("BLOOM_OFF"));
+    std::string out_gl, err;
+    std::string src_v =
+        "#version 120\n"
+        "void main() {\n"
+        "    mat4 invMv = gl_ModelViewMatrixInverse;\n"
+        "    vec4 c = gl_FrontColor + gl_Fog.color + vec4(gl_DepthRange.diff, gl_NormalScale, EXPOSURE_VAL, 0.0);\n"
+        "    gl_Position = invMv * c;\n"
+        "}\n";
+    std::string prep;
+    assert(pp.process(src_v, "test.vsh", prep, err));
+    std::string norm_v = metalrtx_iris::normalize_glsl_to_320es(prep, metalrtx_iris::ShaderStage::Vertex);
+    assert(norm_v.find("inverse(ml_ModelView)") != std::string::npos);
+    assert(norm_v.find("ml_Fog.color") != std::string::npos);
+    assert(norm_v.find("ml_DepthRange.diff") != std::string::npos);
+    assert(norm_v.find("layout(location = 1) in vec4 ml_color;") != std::string::npos);
+    assert(norm_v.find("2.5") != std::string::npos);
+
+    // 5. Canonical block-state keys & rule list evaluation
+    assert(metalrtx_iris::is_known_block_state_key("waterlogged"));
+    assert(metalrtx_iris::is_known_block_state_key("vault_state"));
+    assert(metalrtx_iris::is_known_block_state_key("creaking_heart_state"));
+    assert(!metalrtx_iris::is_known_block_state_key("nonexistent_prop"));
+    std::vector<std::pair<std::string, std::string>> props = {
+        { "waterlogged", "true" }, { "powered", "false" }, { "layers", "4" }
+    };
+    assert(metalrtx_iris::matches_block_state_rule_list("waterlogged=true powered=false", props));
+    assert(!metalrtx_iris::matches_block_state_rule_list("waterlogged=true powered=true", props));
+
+    // 6. WorldDrawQueue replay batching (respects shadowEntities toggle)
+    metalrtx_iris::IrisFiles wf;
+    wf.files["shaders.properties"] = "shadowEntities=false\n";
+    wf.files["world0/shadow.fsh"] = "#version 120\nvoid main(){}\n";
+    wf.files["world0/gbuffers_terrain.fsh"] = "#version 120\nvoid main(){}\n";
+    wf.files["world0/gbuffers_entities.fsh"] = "#version 120\nvoid main(){}\n";
+    wf.shaders_properties.parse("shadowEntities=false\n");
+    auto wplan = metalrtx_iris::plan_pipeline(wf);
+    metalrtx_iris::WorldDrawQueue q;
+    metalrtx_iris::WorldDrawRecord t{};
+    t.bucket = metalrtx::game::DrawBucket::OpaqueTerrain;
+    t.vertex_or_index_count = 360;
+    q.push(t);
+    metalrtx_iris::WorldDrawRecord e{};
+    e.bucket = metalrtx::game::DrawBucket::Entity;
+    e.vertex_or_index_count = 120;
+    q.push(e);
+    metalrtx_iris::WorldDrawRecord eg{};
+    eg.bucket = metalrtx::game::DrawBucket::Entity;
+    eg.vertex_or_index_count = 60;
+    eg.has_glint = true;
+    q.push(eg);
+    auto batches = q.build_batches(wplan);
+    bool saw_shadow_terrain = false, saw_shadow_ent = false, saw_glint = false;
+    for (const auto& b : batches) {
+        if (b.kind == metalrtx_iris::WorldPassKind::ShadowTerrain) saw_shadow_terrain = true;
+        if (b.kind == metalrtx_iris::WorldPassKind::ShadowEntities) saw_shadow_ent = true;
+        if (b.kind == metalrtx_iris::WorldPassKind::EntitiesGlint) saw_glint = true;
+    }
+    assert(saw_shadow_terrain && !saw_shadow_ent && saw_glint);
+
+    // 7. Zip reader skips __MACOSX metadata entries
+    namespace fs = std::filesystem;
+    fs::path zpath = fs::temp_directory_path() / "metalrtx_m10_macosx.zip";
+    auto w16 = [](std::string& b, uint16_t v) {
+        b.push_back(static_cast<char>(v & 0xff));
+        b.push_back(static_cast<char>((v >> 8) & 0xff));
+    };
+    auto w32 = [](std::string& b, uint32_t v) {
+        b.push_back(static_cast<char>(v & 0xff));
+        b.push_back(static_cast<char>((v >> 8) & 0xff));
+        b.push_back(static_cast<char>((v >> 16) & 0xff));
+        b.push_back(static_cast<char>((v >> 24) & 0xff));
+    };
+    auto add = [&](std::string& body, std::string& cd, const std::string& name, const std::string& data) {
+        uint32_t off = static_cast<uint32_t>(body.size());
+        uint32_t sz = static_cast<uint32_t>(data.size());
+        w32(body, 0x04034b50u); w16(body, 20); w16(body, 0); w16(body, 0);
+        w16(body, 0); w16(body, 0); w32(body, 0); w32(body, sz); w32(body, sz);
+        w16(body, static_cast<uint16_t>(name.size())); w16(body, 0);
+        body += name; body += data;
+        w32(cd, 0x02014b50u); w16(cd, 20); w16(cd, 20); w16(cd, 0); w16(cd, 0);
+        w16(cd, 0); w16(cd, 0); w32(cd, 0); w32(cd, sz); w32(cd, sz);
+        w16(cd, static_cast<uint16_t>(name.size())); w16(cd, 0); w16(cd, 0);
+        w16(cd, 0); w16(cd, 0); w32(cd, 0); w32(cd, off);
+        cd += name;
+    };
+    std::string body, cd;
+    add(body, cd, "__MACOSX/._final.fsh", "garbage");
+    add(body, cd, "pack/shaders/final.fsh", "#version 120\nvoid main(){gl_FragColor=vec4(1);}\n");
+    uint32_t cd_off = static_cast<uint32_t>(body.size());
+    std::string zip = body + cd;
+    w32(zip, 0x06054b50u); w16(zip, 0); w16(zip, 0);
+    w16(zip, 2); w16(zip, 2); w32(zip, static_cast<uint32_t>(cd.size())); w32(zip, cd_off); w16(zip, 0);
+    {
+        std::ofstream ofs(zpath, std::ios::binary | std::ios::trunc);
+        ofs.write(zip.data(), static_cast<std::streamsize>(zip.size()));
+    }
+    std::map<std::string, std::string> entries;
+    assert(metalrtx_pack::read_zip_entries(zpath.string(), entries, err));
+    assert(entries.size() == 1 && entries.count("pack/shaders/final.fsh") == 1);
+    fs::remove(zpath);
+}
+
+void test_milestone11_comma_decls_and_directives() {
+    // 1. Comma-separated samplers & varyings + flat qualifier + uniform initializer strip
+    std::string fsrc =
+        "#version 120\n"
+        "uniform sampler2D colortex0, colortex1, noisetex;\n"
+        "uniform float exposure = 1.25;\n"
+        "varying vec2 texcoord, lmcoord;\n"
+        "flat varying int matId;\n"
+        "const float wetnessHalflife = 300.0;\n"
+        "const bool generateShadowMipmap = true;\n"
+        "const int colortex3Format = R32UI;\n"
+        "void main() {\n"
+        "    vec4 a = texture2DGrad(colortex0, texcoord, vec2(0.0), vec2(0.0));\n"
+        "    vec4 b = shadow2DProj(colortex1, vec4(lmcoord, 0.0, 1.0));\n"
+        "    gl_FragColor = (a + b) * exposure;\n"
+        "}\n";
+    std::vector<metalrtx_iris::SamplerBinding> sbs;
+    std::vector<metalrtx_iris::VaryingInterface> vs;
+    std::string norm = metalrtx_iris::normalize_glsl_to_320es(
+        fsrc, metalrtx_iris::ShaderStage::Fragment, &sbs, &vs);
+    assert(sbs.size() == 3);
+    assert(sbs[0].binding == 0 && sbs[1].binding == 1 && sbs[2].binding == 2);
+    assert(sbs[2].semantic == metalrtx_iris::SamplerSemantic::Noisetex);
+    assert(vs.size() == 3);
+    assert(norm.find("layout(location = 0) in vec2 texcoord;") != std::string::npos);
+    assert(norm.find("layout(location = 1) in vec2 lmcoord;") != std::string::npos);
+    assert(norm.find("layout(location = 2) flat in int matId;") != std::string::npos);
+    assert(norm.find("uniform float exposure;") != std::string::npos);
+    assert(norm.find("textureGrad(colortex0") != std::string::npos);
+    assert(norm.find("textureProj(colortex1") != std::string::npos);
+
+    // 2. Pack std140 strips uniform "= default" cleanly
+    auto packed = metalrtx_iris::pack_loose_uniforms_to_std140(
+        "#version 320 es\nprecision highp float;\nuniform float alpha = 0.5;\nvoid main(){}\n", 1);
+    assert(packed.modified && packed.fields.size() == 1 && packed.fields[0].name == "alpha");
+
+    // 3. Extended PackDirectives (wetnessHalflife, generateShadowMipmap, R32UI)
+    metalrtx_iris::PackDirectives pd;
+    metalrtx_iris::parse_pack_const_directives(fsrc, pd);
+    assert(approx(pd.wetness_halflife, 300.0f));
+    assert(pd.generate_shadow_mipmap == true);
+    assert(pd.colortex_formats[3] == metalrtx_iris::ColortexFormat::R32F);
+}
+
+void test_milestone12_varying_matching_and_plain_ubo_fill() {
+    // 1. Deterministic vertex <-> fragment varying matching (reordered & dropped)
+    metalrtx_iris::GlslPreprocessor pp;
+    std::string err;
+    metalrtx_iris::TranslatedShader vert;
+    std::string vsrc =
+        "#version 120\n"
+        "varying vec2 lmcoord;\n"
+        "varying vec2 texcoord;\n"
+        "flat varying int blockId;\n"
+        "void main() { gl_Position = vec4(0.0); }\n";
+    assert(metalrtx_iris::translate_iris_shader(vsrc, metalrtx_iris::ShaderStage::Vertex, "t.vsh", pp, vert, err));
+    assert(vert.varyings.size() == 3);
+    std::map<std::string, uint32_t> locMap;
+    for (const auto& v : vert.varyings) locMap[v.name] = v.location;
+    assert(locMap["lmcoord"] == 0 && locMap["texcoord"] == 1 && locMap["blockId"] == 2);
+
+    metalrtx_iris::TranslatedShader frag;
+    std::string fsrc =
+        "#version 120\n"
+        "flat varying int blockId;\n"
+        "varying vec2 texcoord;\n"
+        "uniform float alphaTestRef;\n"
+        "uniform int worldDay;\n"
+        "uniform mat4 gCustomMat;\n"
+        "void main() { gl_FragColor = vec4(alphaTestRef + float(worldDay)); }\n";
+    assert(metalrtx_iris::translate_iris_shader(fsrc, metalrtx_iris::ShaderStage::Fragment, "t.fsh", pp, frag, err, &locMap));
+    // Reordered fragment varyings MUST adopt vertex locations (blockId=2, texcoord=1)!
+    assert(frag.glsl_es_source.find("layout(location = 2) flat in int blockId;") != std::string::npos);
+    assert(frag.glsl_es_source.find("layout(location = 1) in vec2 texcoord;") != std::string::npos);
+
+    // 2. MLPlainUniforms std140 buffer fill
+    auto packed = metalrtx_iris::pack_loose_uniforms_to_std140(
+        "#version 320 es\nprecision highp float;\n"
+        "uniform float alphaTestRef;\n"
+        "uniform int worldDay;\n"
+        "uniform mat4 gCustomMat;\nvoid main(){}\n", 1);
+    assert(packed.modified && packed.fields.size() == 3);
+    std::map<std::string, float> vals = { { "alphaTestRef", 0.25f }, { "worldDay", 7.0f } };
+    std::vector<uint8_t> bytes;
+    metalrtx_iris::fill_plain_uniform_buffer(packed.fields, packed.total_size, vals, bytes);
+    assert(bytes.size() >= packed.total_size);
+    float fval = 0.0f;
+    int32_t ival = 0;
+    float m00 = 0.0f;
+    std::memcpy(&fval, bytes.data() + packed.fields[0].offset, 4);
+    std::memcpy(&ival, bytes.data() + packed.fields[1].offset, 4);
+    std::memcpy(&m00, bytes.data() + packed.fields[2].offset, 4);
+    assert(approx(fval, 0.25f));
+    assert(ival == 7);
+    assert(approx(m00, 1.0f)); // identity fallback for mat4
+
+    // 3. SPIRV-Cross generated MSL buffer slot resolution
+    std::string msl_sample =
+        "fragment float4 main0(constant MLIrisUniforms& _12 [[buffer(0)]], "
+        "constant MLPlainUniforms& _34 [[buffer(2)]]) { return float4(1.0); }";
+    assert(metalrtx_iris::find_msl_uniform_buffer_slot(msl_sample, "MLIrisUniforms") == 0);
+    assert(metalrtx_iris::find_msl_uniform_buffer_slot(msl_sample, "MLPlainUniforms") == 2);
+    assert(metalrtx_iris::find_msl_uniform_buffer_slot(msl_sample, "Missing") == -1);
+}
+
 } // namespace
 
 int main() {
@@ -774,6 +1034,9 @@ int main() {
     test_milestone5_pbr_mob_and_exec();
     test_milestone8_real_iris_compat();
     test_milestone9_shadow_noise_and_ping_pong();
-    std::printf("All MetalRTX Milestone 9 tests PASSED.\n");
+    test_milestone10_uniforms_lens_options_and_replay();
+    test_milestone11_comma_decls_and_directives();
+    test_milestone12_varying_matching_and_plain_ubo_fill();
+    std::printf("All MetalRTX Milestone 12 tests PASSED.\n");
     return 0;
 }

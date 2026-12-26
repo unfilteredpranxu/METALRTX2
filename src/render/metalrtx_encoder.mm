@@ -45,6 +45,11 @@ static void extract_live_camera(const uint8_t* base, size_t len, MetalRTXFacts* 
     metalrtx_iris::BedrockCameraObservation obs{};
     std::memcpy(obs.model_view, base + vOff, 64);
     std::memcpy(obs.projection, base + pOff, 64);
+    // Filter out orthographic/HUD/inventory draws so they never overwrite the live
+    // 3D world perspective camera matrices.
+    if (!metalrtx_iris::is_perspective_projection(obs.projection)) {
+        return;
+    }
     if (facts.fogColorOffset >= 0 && static_cast<size_t>(facts.fogColorOffset) + 16 <= len) {
         float fc[4]{};
         std::memcpy(fc, base + facts.fogColorOffset, 16);
