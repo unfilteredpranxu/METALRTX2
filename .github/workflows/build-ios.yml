@@ -12,6 +12,12 @@ on:
         default: "true"
         type: choice
         options: [ "true", "false" ]
+      macos_runner:
+        description: "macOS runner pool to use"
+        required: false
+        default: "macos-15"
+        type: choice
+        options: [ "macos-15", "macos-15-intel", "macos-latest" ]
 
 jobs:
   test-core:
@@ -39,7 +45,7 @@ jobs:
 
   build-ios:
     name: Build iOS ARM64 MetalRTX.dylib (macOS)
-    runs-on: macos-latest
+    runs-on: ${{ github.event.inputs.macos_runner || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
 
