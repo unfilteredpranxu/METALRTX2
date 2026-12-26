@@ -8,13 +8,408 @@
 
 namespace metalrtx::renderer {
 
+namespace {
+
+// Embedded copy of src/shaders/postprocess.metal so the injected dylib never
+// depends on external bundle paths when running inside a host iOS app.
+const char* kPostProcessMSL = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+constant float DISPLAY_GAMMA = 2.2;
+constant float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+struct Corner { float4 position [[position]]; float2 uv; };
+struct Look {
+    packed_float3 tint;
+    float exposure;
+    float exposure_compensation;
+    float hdr_strength;
+    float saturation;
+    float contrast;
+    float vignette;
+    float bloom_intensity;
+    float bloom_threshold;
+    int tonemap;
+    uint auto_exposure;
+    uint srgb;
+};
+struct Adapt { float key; float speed; float least; float most; };
+struct Exposure { float value; float average; };
+
+vertex Corner metalrtx_corner(uint id [[vertex_id]]) {
+    const float2 p = float2(float((id << 1) & 2), float(id & 2));
+    return {float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0), p};
+}
+
+static float3 written(float3 c, uint srgb) {
+    return srgb == 0 ? c : select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045);
+}
+static float3 to_linear(float3 display) { return pow(max(display, 0.0), DISPLAY_GAMMA); }
+static float3 to_display(float3 light) { return pow(clamp(light, 0.0, 1.0), 1.0 / DISPLAY_GAMMA); }
+static float3 expand_hdr(float3 light, float strength) { return light / max(1.0 - strength * dot(light, LUMA), 0.05); }
+static float3 aces(float3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+
+static float3 agx_contrast(float3 x) {
+    const float3 x2 = x * x;
+    const float3 x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+static float3 agx(float3 x) {
+    const float3x3 inset = float3x3(
+        float3(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+        float3(0.0784335999999992, 0.878468636469772, 0.0784336),
+        float3(0.0792237451477643, 0.0791661274605434, 0.879142973793104));
+    const float3x3 outset = float3x3(
+        float3(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+        float3(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+        float3(-0.0990297440797205, -0.0989611768448433, 1.15107367264116));
+    const float min_ev = -12.47393;
+    const float max_ev = 4.026069;
+    const float3 v = clamp(log2(max(inset * x, 1.0e-10)), min_ev, max_ev);
+    return pow(max(outset * agx_contrast((v - min_ev) / (max_ev - min_ev)), 0.0), DISPLAY_GAMMA);
+}
+static float3 pbr_neutral(float3 color) {
+    const float start = 0.76;
+    const float desaturation = 0.15;
+    const float x = min(color.r, min(color.g, color.b));
+    color -= x < 0.08 ? x - 6.25 * x * x : 0.04;
+    const float peak = max(color.r, max(color.g, color.b));
+    if (peak < start) return color;
+    const float d = 1.0 - start;
+    const float new_peak = 1.0 - d * d / (peak + d - start);
+    color *= new_peak / peak;
+    return mix(color, float3(new_peak), 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0));
+}
+static float3 tonemap(float3 light, int op) {
+    if (op == 1) return aces(light);
+    if (op == 2) return agx(light);
+    if (op == 3) return pbr_neutral(light);
+    return light / (light + 1.0);
+}
+
+constexpr sampler smooth(filter::linear, address::clamp_to_edge);
+
+fragment float4 metalrtx_bright(Corner in [[stage_in]], texture2d<float> scene [[texture(0)]], constant Look& look [[buffer(0)]]) {
+    const float3 c = scene.sample(smooth, in.uv).rgb;
+    const float l = dot(c, LUMA);
+    const float knee = max(look.bloom_threshold * 0.5, 1e-4);
+    float soft = clamp(l - look.bloom_threshold + knee, 0.0, 2.0 * knee);
+    soft = soft * soft / (4.0 * knee);
+    return float4(c * max(max(soft, l - look.bloom_threshold) / max(l, 1e-4), 0.0), 1.0);
+}
+
+fragment float4 metalrtx_blur(Corner in [[stage_in]], texture2d<float> from [[texture(0)]], constant float2& stride [[buffer(0)]]) {
+    const float w[5] = {0.227027, 0.194594, 0.121621, 0.054054, 0.016216};
+    float3 acc = from.sample(smooth, in.uv).rgb * w[0];
+    for (int i = 1; i < 5; ++i) {
+        acc += (from.sample(smooth, in.uv + stride * float(i)).rgb +
+                from.sample(smooth, in.uv - stride * float(i)).rgb) * w[i];
+    }
+    return float4(acc, 1.0);
+}
+
+fragment float4 metalrtx_composite(Corner in [[stage_in]], texture2d<float> scene [[texture(0)]], texture2d<float> bloom [[texture(1)]],
+                                   constant Look& look [[buffer(0)]], constant Exposure& adapted [[buffer(1)]]) {
+    const float4 was = scene.read(uint2(in.position.xy));
+    const float exposure = look.auto_exposure != 0 && adapted.value > 0.0 ? adapted.value : look.exposure;
+    float3 light = expand_hdr(to_linear(was.rgb), look.hdr_strength);
+    if (look.bloom_intensity > 0.0) light += to_linear(bloom.sample(smooth, in.uv).rgb) * look.bloom_intensity;
+    const float3 display = to_display(tonemap(light * exposure * look.exposure_compensation * float3(look.tint), look.tonemap));
+    float3 graded = mix(float3(dot(display, LUMA)), display, look.saturation);
+    graded = (graded - 0.5) * look.contrast + 0.5;
+    const float2 d = in.uv - 0.5;
+    graded *= clamp(1.0 - look.vignette * dot(d, d) * 2.0, 0.0, 1.0);
+    return float4(written(clamp(graded, 0.0, 1.0), look.srgb), was.a);
+}
+
+constant float MIN_LOG = -8.0;
+constant float LOG_RANGE = 12.0;
+constant uint STEP = 2;
+
+kernel void metalrtx_histogram(uint2 at [[thread_position_in_grid]], texture2d<float> scene [[texture(0)]],
+                               device atomic_uint* bins [[buffer(0)]], constant Adapt& adapt [[buffer(1)]]) {
+    (void)adapt;
+    const uint2 p = at * STEP;
+    if (p.x >= scene.get_width() || p.y >= scene.get_height()) return;
+    const float lum = dot(pow(scene.read(p).rgb, 2.2), LUMA);
+    const float t = clamp((log2(max(lum, 1.0e-5)) - MIN_LOG) / LOG_RANGE, 0.0, 1.0);
+    atomic_fetch_add_explicit(&bins[int(t * 255.0 + 0.5)], 1u, memory_order_relaxed);
+}
+
+kernel void metalrtx_adapt(device const uint* bins [[buffer(0)]], constant Adapt& adapt [[buffer(1)]],
+                           device Exposure& exposure [[buffer(2)]]) {
+    float total = 0.0;
+    float weighted = 0.0;
+    for (int i = 0; i < 256; i++) {
+        const float count = float(bins[i]);
+        weighted += count * (MIN_LOG + float(i) / 255.0 * LOG_RANGE);
+        total += count;
+    }
+    const float average = exp2(total > 0.0 ? weighted / total : MIN_LOG);
+    const float target = clamp(adapt.key / max(average, 1.0e-4), adapt.least, adapt.most);
+    exposure.value = exposure.value <= 0.0 ? target : mix(exposure.value, target, adapt.speed);
+    exposure.average = average;
+}
+)METAL";
+
+// Byte-for-byte layout matching `Look`, `Adapt`, and `Exposure` in postprocess.metal
+struct PostLook {
+    float tint[3];
+    float exposure;
+    float exposure_compensation;
+    float hdr_strength;
+    float saturation;
+    float contrast;
+    float vignette;
+    float bloom_intensity;
+    float bloom_threshold;
+    int32_t tonemap;
+    uint32_t auto_exposure;
+    uint32_t srgb;
+};
+
+struct PostAdapt {
+    float key;
+    float speed;
+    float least;
+    float most;
+};
+
+struct PostExposure {
+    float value;
+    float average;
+};
+
+struct PostPipelineState {
+    id<MTLRenderPipelineState> brightPso = nil;
+    id<MTLRenderPipelineState> blurPso = nil;
+    id<MTLRenderPipelineState> compositePso = nil;
+    id<MTLComputePipelineState> histPso = nil;
+    id<MTLComputePipelineState> adaptPso = nil;
+    id<MTLTexture> sceneCopy = nil;
+    id<MTLTexture> bloomA = nil;
+    id<MTLTexture> bloomB = nil;
+    id<MTLBuffer> histogramBuf = nil;
+    id<MTLBuffer> exposureBuf = nil;
+    MTLPixelFormat compositeFormat = MTLPixelFormatInvalid;
+    NSUInteger w = 0;
+    NSUInteger h = 0;
+};
+
+PostPipelineState& post_state() {
+    static PostPipelineState s;
+    return s;
+}
+
+void ensure_postprocess(id<MTLDevice> device, NSUInteger w, NSUInteger h, MTLPixelFormat drawableFormat) {
+    auto& ps = post_state();
+    if (!device || w == 0 || h == 0) return;
+
+    if (!ps.histPso || ps.compositeFormat != drawableFormat) {
+        NSError* err = nil;
+        NSString* src = [NSString stringWithUTF8String:kPostProcessMSL];
+        id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
+        if (!lib) {
+#ifdef METALRTX_ENABLE_LOGGING
+            os_log_error(metalrtx::log(), "postprocess.metal compile failed: %{public}@", err);
+#endif
+            return;
+        }
+        id<MTLFunction> vCorner = [lib newFunctionWithName:@"metalrtx_corner"];
+        id<MTLFunction> fBright = [lib newFunctionWithName:@"metalrtx_bright"];
+        id<MTLFunction> fBlur   = [lib newFunctionWithName:@"metalrtx_blur"];
+        id<MTLFunction> fComp   = [lib newFunctionWithName:@"metalrtx_composite"];
+        id<MTLFunction> kHist   = [lib newFunctionWithName:@"metalrtx_histogram"];
+        id<MTLFunction> kAdapt  = [lib newFunctionWithName:@"metalrtx_adapt"];
+
+        auto make_rps = [&](id<MTLFunction> frag, MTLPixelFormat fmt) -> id<MTLRenderPipelineState> {
+            MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
+            d.vertexFunction = vCorner;
+            d.fragmentFunction = frag;
+            d.colorAttachments[0].pixelFormat = fmt;
+            return [device newRenderPipelineStateWithDescriptor:d error:&err];
+        };
+        ps.brightPso = make_rps(fBright, MTLPixelFormatRGBA16Float);
+        ps.blurPso = make_rps(fBlur, MTLPixelFormatRGBA16Float);
+        ps.compositePso = make_rps(fComp, drawableFormat);
+        ps.histPso = [device newComputePipelineStateWithFunction:kHist error:&err];
+        ps.adaptPso = [device newComputePipelineStateWithFunction:kAdapt error:&err];
+        ps.compositeFormat = drawableFormat;
+
+        if (!ps.histogramBuf) {
+            ps.histogramBuf = [device newBufferWithLength:256 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        }
+        if (!ps.exposureBuf) {
+            ps.exposureBuf = [device newBufferWithLength:sizeof(PostExposure) options:MTLResourceStorageModeShared];
+            PostExposure init{ 1.0f, 0.18f };
+            std::memcpy(ps.exposureBuf.contents, &init, sizeof(init));
+        }
+    }
+
+    if (ps.w != w || ps.h != h || !ps.sceneCopy || ps.sceneCopy.pixelFormat != drawableFormat) {
+        ps.w = w;
+        ps.h = h;
+        MTLTextureDescriptor* sceneDesc = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:drawableFormat width:w height:h mipmapped:NO];
+        sceneDesc.usage = MTLTextureUsageShaderRead;
+        sceneDesc.storageMode = MTLStorageModePrivate;
+        ps.sceneCopy = [device newTextureWithDescriptor:sceneDesc];
+
+        NSUInteger bw = (w / 2 > 1) ? (w / 2) : 1;
+        NSUInteger bh = (h / 2 > 1) ? (h / 2) : 1;
+        MTLTextureDescriptor* bloomDesc = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:bw height:bh mipmapped:NO];
+        bloomDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        bloomDesc.storageMode = MTLStorageModePrivate;
+        ps.bloomA = [device newTextureWithDescriptor:bloomDesc];
+        ps.bloomB = [device newTextureWithDescriptor:bloomDesc];
+    }
+}
+
+void run_postprocess(id<MTLDevice> device,
+                     id<MTLCommandBuffer> cmd,
+                     id<MTLTexture> drawableTex) {
+    ensure_postprocess(device, drawableTex.width, drawableTex.height, drawableTex.pixelFormat);
+    auto& ps = post_state();
+    if (!ps.compositePso || !ps.brightPso || !ps.blurPso || !ps.sceneCopy || !ps.bloomA || !ps.bloomB) {
+        return;
+    }
+
+    // 1. Snapshot rendered game frame into sceneCopy
+    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    if (!blit) return;
+    [blit copyFromTexture:drawableTex
+              sourceSlice:0 sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(drawableTex.width, drawableTex.height, 1)
+                toTexture:ps.sceneCopy
+         destinationSlice:0 destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    if (ps.histogramBuf) {
+        [blit fillBuffer:ps.histogramBuf range:NSMakeRange(0, 256 * sizeof(uint32_t)) value:0];
+    }
+    [blit endEncoding];
+
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    float exposureVal = [defaults objectForKey:@"metalrtx_exposure"] ? [defaults floatForKey:@"metalrtx_exposure"] : 1.0f;
+    float bloomVal = [defaults objectForKey:@"metalrtx_bloom_strength"] ? [defaults floatForKey:@"metalrtx_bloom_strength"] : 0.35f;
+
+    PostLook look{};
+    look.tint[0] = 1.0f; look.tint[1] = 1.0f; look.tint[2] = 1.0f;
+    look.exposure = (exposureVal > 0.0f) ? exposureVal : 1.0f;
+    look.exposure_compensation = 1.0f;
+    look.hdr_strength = 0.25f;
+    look.saturation = 1.12f;
+    look.contrast = 1.06f;
+    look.vignette = 0.18f;
+    look.bloom_intensity = bloomVal;
+    look.bloom_threshold = 0.72f;
+    look.tonemap = 1; // ACES
+    look.auto_exposure = 1;
+    look.srgb = 0;
+
+    PostAdapt adapt{ 0.22f, 0.08f, 0.5f, 2.2f };
+
+    // 2. Histogram & auto-exposure compute passes
+    if (ps.histPso && ps.adaptPso && ps.histogramBuf && ps.exposureBuf) {
+        id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
+        if (ce) {
+            [ce setComputePipelineState:ps.histPso];
+            [ce setTexture:ps.sceneCopy atIndex:0];
+            [ce setBuffer:ps.histogramBuf offset:0 atIndex:0];
+            [ce setBytes:&adapt length:sizeof(adapt) atIndex:1];
+            NSUInteger gw = (ps.sceneCopy.width + 1) / 2;
+            NSUInteger gh = (ps.sceneCopy.height + 1) / 2;
+            MTLSize tg = MTLSizeMake(16, 16, 1);
+            MTLSize grid = MTLSizeMake((gw + 15) / 16, (gh + 15) / 16, 1);
+            [ce dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+
+            [ce setComputePipelineState:ps.adaptPso];
+            [ce setBuffer:ps.histogramBuf offset:0 atIndex:0];
+            [ce setBytes:&adapt length:sizeof(adapt) atIndex:1];
+            [ce setBuffer:ps.exposureBuf offset:0 atIndex:2];
+            [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [ce endEncoding];
+        }
+    }
+
+    // 3. Bloom bright-pass -> half-res bloomA
+    {
+        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = ps.bloomA;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+        if (enc) {
+            [enc setRenderPipelineState:ps.brightPso];
+            [enc setFragmentTexture:ps.sceneCopy atIndex:0];
+            [enc setFragmentBytes:&look length:sizeof(look) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+        }
+    }
+
+    // 4. Separable Gaussian blur (H: bloomA -> bloomB, V: bloomB -> bloomA)
+    float strideH[2] = { 1.0f / static_cast<float>(ps.bloomA.width), 0.0f };
+    float strideV[2] = { 0.0f, 1.0f / static_cast<float>(ps.bloomA.height) };
+    {
+        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = ps.bloomB;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+        if (enc) {
+            [enc setRenderPipelineState:ps.blurPso];
+            [enc setFragmentTexture:ps.bloomA atIndex:0];
+            [enc setFragmentBytes:strideH length:sizeof(strideH) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+        }
+    }
+    {
+        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = ps.bloomA;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+        if (enc) {
+            [enc setRenderPipelineState:ps.blurPso];
+            [enc setFragmentTexture:ps.bloomB atIndex:0];
+            [enc setFragmentBytes:strideV length:sizeof(strideV) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+        }
+    }
+
+    // 5. Final composite + ACES tonemap + bloom + auto-exposure onto drawable
+    {
+        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = drawableTex;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+        if (enc) {
+            [enc setRenderPipelineState:ps.compositePso];
+            [enc setFragmentTexture:ps.sceneCopy atIndex:0];
+            [enc setFragmentTexture:ps.bloomA atIndex:1];
+            [enc setFragmentBytes:&look length:sizeof(look) atIndex:0];
+            if (ps.exposureBuf) [enc setFragmentBuffer:ps.exposureBuf offset:0 atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+        }
+    }
+}
+
+} // namespace
+
 MTLPixelFormat to_mtl_pixel_format(metalrtx_iris::ColortexFormat fmt) {
     using F = metalrtx_iris::ColortexFormat;
     switch (fmt) {
         case F::RGBA16F:    return MTLPixelFormatRGBA16Float;
         case F::RGBA32F:    return MTLPixelFormatRGBA32Float;
         case F::R11G11B10F: return MTLPixelFormatRG11B10Float;
-        case F::RGB16F:     return MTLPixelFormatRGBA16Float; // iOS Metal has no 3-channel float RT
+        case F::RGB16F:     return MTLPixelFormatRGBA16Float;
         case F::RG16F:      return MTLPixelFormatRG16Float;
         case F::RG32F:      return MTLPixelFormatRG32Float;
         case F::R16F:       return MTLPixelFormatR16Float;
@@ -123,12 +518,7 @@ id<MTLRenderPipelineState> MetalRenderer::pipeline_for(const std::string& cache_
     pso_desc.depthAttachmentPixelFormat = depth_format;
 
     id<MTLRenderPipelineState> pso = [device_ newRenderPipelineStateWithDescriptor:pso_desc error:&err];
-    if (!pso) {
-#ifdef METALRTX_ENABLE_LOGGING
-        os_log_error(metalrtx::log(), "PSO link failed (%{public}@): %{public}@", key, err);
-#endif
-        return nil;
-    }
+    if (!pso) return nil;
     pipeline_cache_[key] = pso;
     return pso;
 }
@@ -151,9 +541,16 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
                                          id<MTLTexture> drawable_texture,
                                          const metalrtx_iris::FrameInputs& inputs) {
     if (!device_ || !command_buffer || !drawable_texture) return;
-    ensure_targets(drawable_texture.width, drawable_texture.height);
 
-    // Upload live per-frame std140 uniform block into triple-buffered ring
+    // 1. Always run the live 6-pass postprocess.metal pipeline (histogram, auto-exposure,
+    //    bright-pass bloom, H+V Gaussian blur, ACES tonemap, grading & vignette) when enabled.
+    run_postprocess(device_, command_buffer, drawable_texture);
+
+    // 2. If an Iris pack is loaded, also update std140 uniforms and run its composite/final passes.
+    auto schedule = gles_.build_frame_schedule();
+    if (schedule.empty()) return;
+
+    ensure_targets(drawable_texture.width, drawable_texture.height);
     gles_.uniforms().update_frame(inputs);
     id<MTLBuffer> ubuf = uniform_ring_[frame_slot_];
     frame_slot_ = (frame_slot_ + 1) % 3;
@@ -161,7 +558,6 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
         std::memcpy(ubuf.contents, &gles_.uniforms().gpu_uniforms(), sizeof(metalrtx_iris::IrisFrameUniforms));
     }
 
-    auto schedule = gles_.build_frame_schedule();
     for (const auto& pass : schedule) {
         if (pass.phase != metalrtx_iris::StagePhase::Deferred &&
             pass.phase != metalrtx_iris::StagePhase::Composite &&

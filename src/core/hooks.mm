@@ -84,7 +84,11 @@ id hooked_render_command_encoder(id self, SEL _cmd, MTLRenderPassDescriptor* des
 id hooked_new_pipeline_state(id self, SEL _cmd, MTLRenderPipelineDescriptor* desc, NSError** error) {
     using Fn = id (*)(id, SEL, MTLRenderPipelineDescriptor*, NSError**);
     auto orig = reinterpret_cast<Fn>(state().newPipelineState.original_for(self));
-    return orig ? orig(self, _cmd, desc, error) : nil;
+    id pso = orig ? orig(self, _cmd, desc, error) : nil;
+    if (pso && desc) {
+        game::tag_pipeline_state(pso, desc);
+    }
+    return pso;
 }
 
 id hooked_new_depth_state(id self, SEL _cmd, MTLDepthStencilDescriptor* desc) {
@@ -185,6 +189,7 @@ void game_draws_hook(id<MTLDevice> device, Class commandBufferClass) {
     s.renderCommandEncoder.add(commandBufferClass,
                                @selector(renderCommandEncoderWithDescriptor:),
                                reinterpret_cast<IMP>(hooked_render_command_encoder));
+    game::shader_texts_hook(device);
 }
 
 void hook_classes(id<MTLDevice> device, id<CAMetalDrawable> drawable) {

@@ -28,6 +28,12 @@ struct BufferSlot {
 /// Associated-object key used by setRenderPipelineState: to retrieve MetalRTXFacts.
 extern const char kFactsKey;
 
+/// Swizzles MTLDevice newLibraryWithSource:* to capture shader sources for classification.
+void shader_texts_hook(id<MTLDevice> device);
+
+/// Attaches a MetalRTXFacts instance to a compiled pipeline state descriptor.
+void tag_pipeline_state(id<MTLRenderPipelineState> pso, MTLRenderPipelineDescriptor* desc);
+
 } // namespace metalrtx::game
 
 @interface MetalRTXFacts : NSObject

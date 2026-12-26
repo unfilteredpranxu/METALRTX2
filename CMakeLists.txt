@@ -95,6 +95,7 @@ if(APPLE)
         src/core/entry.mm
         src/core/hooks.mm
         src/core/settings.mm
+        src/render/shader_classifier.mm
         src/render/metalrtx_encoder.mm
         src/render/metalrtx_renderer.mm
         src/render/java_packs.mm
