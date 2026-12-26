@@ -31,8 +31,11 @@ extern const char kFactsKey;
 /// Swizzles MTLDevice newLibraryWithSource:* to capture shader sources for classification.
 void shader_texts_hook(id<MTLDevice> device);
 
-/// Attaches a MetalRTXFacts instance to a compiled pipeline state descriptor.
-void tag_pipeline_state(id<MTLRenderPipelineState> pso, MTLRenderPipelineDescriptor* desc);
+/// Attaches a MetalRTXFacts instance to a compiled pipeline state descriptor
+/// (optionally inspecting fragment sampler bindings via MTLRenderPipelineReflection).
+void tag_pipeline_state(id<MTLRenderPipelineState> pso,
+                        MTLRenderPipelineDescriptor* desc,
+                        MTLRenderPipelineReflection* _Nullable reflection);
 
 } // namespace metalrtx::game
 
@@ -41,8 +44,10 @@ void tag_pipeline_state(id<MTLRenderPipelineState> pso, MTLRenderPipelineDescrip
 @property (nonatomic, assign) BOOL isTerrain;
 @property (nonatomic, assign) BOOL isSky;
 @property (nonatomic, assign) BOOL isWater;
+@property (nonatomic, assign) BOOL isWeather;
 @property (nonatomic, assign) BOOL isHand;
 @property (nonatomic, assign) BOOL isEntity;
+@property (nonatomic, assign) NSInteger primaryTextureIndex;
 @end
 
 @interface MetalRTXDepthRule : NSObject

@@ -52,6 +52,7 @@ struct HookState {
     Hooks drawablePresentAfterMin;
     Hooks renderCommandEncoder;
     Hooks newPipelineState;
+    Hooks newPipelineStateRefl;
     Hooks newDepthStencilState;
     Hooks newTexture;
 };
@@ -86,7 +87,24 @@ id hooked_new_pipeline_state(id self, SEL _cmd, MTLRenderPipelineDescriptor* des
     auto orig = reinterpret_cast<Fn>(state().newPipelineState.original_for(self));
     id pso = orig ? orig(self, _cmd, desc, error) : nil;
     if (pso && desc) {
-        game::tag_pipeline_state(pso, desc);
+        game::tag_pipeline_state(pso, desc, nil);
+    }
+    return pso;
+}
+
+id hooked_new_pipeline_state_refl(id self,
+                                  SEL _cmd,
+                                  MTLRenderPipelineDescriptor* desc,
+                                  MTLPipelineOption options,
+                                  MTLRenderPipelineReflection** reflection,
+                                  NSError** error) {
+    using Fn = id (*)(id, SEL, MTLRenderPipelineDescriptor*, MTLPipelineOption, MTLRenderPipelineReflection**, NSError**);
+    auto orig = reinterpret_cast<Fn>(state().newPipelineStateRefl.original_for(self));
+    MTLRenderPipelineReflection* localRefl = nil;
+    id pso = orig ? orig(self, _cmd, desc, options, reflection ? reflection : &localRefl, error) : nil;
+    if (pso && desc) {
+        MTLRenderPipelineReflection* usedRefl = reflection ? *reflection : localRefl;
+        game::tag_pipeline_state(pso, desc, usedRefl);
     }
     return pso;
 }
@@ -105,6 +123,9 @@ id hooked_new_texture(id self, SEL _cmd, MTLTextureDescriptor* desc) {
 
 id hooked_next_drawable(CAMetalLayer* self, SEL _cmd) {
     using Fn = id (*)(id, SEL);
+    if (self && self.framebufferOnly && is_renderer_enabled()) {
+        self.framebufferOnly = NO;
+    }
     auto orig = reinterpret_cast<Fn>(state().nextDrawable.original_for(self));
     id drawable = orig ? orig(self, _cmd) : nil;
     if (drawable) {
@@ -119,34 +140,40 @@ void hooked_commit(id self, SEL _cmd) {
     if (orig) orig(self, _cmd);
 }
 
+void run_will_present(id cmdBuf, id<MTLDrawable> drawable) {
+    if (!is_renderer_enabled() || !drawable) return;
+    if (![drawable conformsToProtocol:@protocol(CAMetalDrawable)]) return;
+    if (tInsideMetalRTX || ![cmdBuf conformsToProtocol:@protocol(MTLCommandBuffer)]) return;
+
+    id<CAMetalDrawable> metalDrawable = static_cast<id<CAMetalDrawable>>(drawable);
+    tInsideMetalRTX = true;
+    metalrtx_iris::FrameInputs inputs{};
+    metalrtx_windows::mat4_identity(inputs.model_view);
+    metalrtx_windows::mat4_identity(inputs.projection);
+    metalrtx_windows::mat4_identity(inputs.shadow_model_view);
+    metalrtx_windows::mat4_identity(inputs.shadow_projection);
+    renderer::MetalRenderer::shared().execute_frame_passes(
+        static_cast<id<MTLCommandBuffer>>(cmdBuf), metalDrawable.texture, inputs);
+    tInsideMetalRTX = false;
+}
+
 void hooked_present_drawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
     using Fn = void (*)(id, SEL, id<MTLDrawable>);
-    if (is_renderer_enabled() && [drawable conformsToProtocol:@protocol(CAMetalDrawable)]) {
-        id<CAMetalDrawable> metalDrawable = static_cast<id<CAMetalDrawable>>(drawable);
-        if (!tInsideMetalRTX && [self conformsToProtocol:@protocol(MTLCommandBuffer)]) {
-            tInsideMetalRTX = true;
-            metalrtx_iris::FrameInputs inputs{};
-            metalrtx_windows::mat4_identity(inputs.model_view);
-            metalrtx_windows::mat4_identity(inputs.projection);
-            metalrtx_windows::mat4_identity(inputs.shadow_model_view);
-            metalrtx_windows::mat4_identity(inputs.shadow_projection);
-            renderer::MetalRenderer::shared().execute_frame_passes(
-                static_cast<id<MTLCommandBuffer>>(self), metalDrawable.texture, inputs);
-            tInsideMetalRTX = false;
-        }
-    }
+    run_will_present(self, drawable);
     auto orig = reinterpret_cast<Fn>(state().presentDrawable.original_for(self));
     if (orig) orig(self, _cmd, drawable);
 }
 
 void hooked_present_drawable_at(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval time) {
     using Fn = void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval);
+    run_will_present(self, drawable);
     auto orig = reinterpret_cast<Fn>(state().presentDrawableAtTime.original_for(self));
     if (orig) orig(self, _cmd, drawable, time);
 }
 
 void hooked_present_drawable_after(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval duration) {
     using Fn = void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval);
+    run_will_present(self, drawable);
     auto orig = reinterpret_cast<Fn>(state().presentDrawableAfterMin.original_for(self));
     if (orig) orig(self, _cmd, drawable, duration);
 }
@@ -180,6 +207,9 @@ void game_draws_hook(id<MTLDevice> device, Class commandBufferClass) {
     s.newPipelineState.add(devClass,
                            @selector(newRenderPipelineStateWithDescriptor:error:),
                            reinterpret_cast<IMP>(hooked_new_pipeline_state));
+    s.newPipelineStateRefl.add(devClass,
+                               @selector(newRenderPipelineStateWithDescriptor:options:reflection:error:),
+                               reinterpret_cast<IMP>(hooked_new_pipeline_state_refl));
     s.newDepthStencilState.add(devClass,
                                @selector(newDepthStencilStateWithDescriptor:),
                                reinterpret_cast<IMP>(hooked_new_depth_state));

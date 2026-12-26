@@ -3,7 +3,6 @@
 #include "metalrtx/modules.hpp"
 #import <objc/runtime.h>
 #import <os/log.h>
-#include <mutex>
 
 namespace metalrtx::game {
 
@@ -61,6 +60,9 @@ void classify_text(NSString* text, MetalRTXFacts* facts) {
     if ([lower containsString:@"water"] || [lower containsString:@"portal"] || [lower containsString:@"translucent"]) {
         facts.isWater = YES;
     }
+    if ([lower containsString:@"weather"] || [lower containsString:@"rain"]) {
+        facts.isWeather = YES;
+    }
     if ([lower containsString:@"sky"] || [lower containsString:@"sun_moon"] || [lower containsString:@"cloud"]) {
         facts.isSky = YES;
     }
@@ -69,6 +71,42 @@ void classify_text(NSString* text, MetalRTXFacts* facts) {
     }
     if ([lower containsString:@"firstperson"] || [lower containsString:@"held"] || [lower containsString:@"hand"]) {
         facts.isHand = YES;
+    }
+}
+
+void classify_reflection(MTLRenderPipelineReflection* reflection, MetalRTXFacts* facts) {
+    if (!reflection) return;
+    auto check_binding = [&](NSString* name, NSUInteger index) {
+        if (!name) return;
+        if ([name isEqualToString:@"s_WeatherTexture"]) {
+            facts.isWeather = YES;
+            facts.primaryTextureIndex = static_cast<NSInteger>(index);
+        } else if ([name isEqualToString:@"s_SkyTexture"] || [name isEqualToString:@"s_SunMoonTexture"]) {
+            facts.isSky = YES;
+            facts.primaryTextureIndex = static_cast<NSInteger>(index);
+        } else if ([name isEqualToString:@"s_ParticleTexture"] ||
+                   [name isEqualToString:@"s_BeaconTexture"] ||
+                   [name isEqualToString:@"s_CracksTexture"] ||
+                   [name isEqualToString:@"s_GlyphTexture"] ||
+                   [name isEqualToString:@"s_FlameAtlas"] ||
+                   [name isEqualToString:@"s_ParallaxTexture"] ||
+                   [name isEqualToString:@"s_GlintTexture"]) {
+            facts.primaryTextureIndex = static_cast<NSInteger>(index);
+        }
+    };
+    if (@available(iOS 16.0, *)) {
+        for (id<MTLBinding> binding in reflection.fragmentBindings) {
+            if (binding.type != MTLBindingTypeTexture) continue;
+            check_binding(binding.name, binding.index);
+        }
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        for (MTLArgument* arg in reflection.fragmentArguments) {
+            if (arg.type != MTLArgumentTypeTexture) continue;
+            check_binding(arg.name, arg.index);
+        }
+#pragma clang diagnostic pop
     }
 }
 
@@ -91,23 +129,19 @@ void shader_texts_hook(id<MTLDevice> device) {
 #endif
 }
 
-void tag_pipeline_state(id<MTLRenderPipelineState> pso, MTLRenderPipelineDescriptor* desc) {
+void tag_pipeline_state(id<MTLRenderPipelineState> pso,
+                        MTLRenderPipelineDescriptor* desc,
+                        MTLRenderPipelineReflection* reflection) {
     if (!pso || !desc) return;
     MetalRTXFacts* facts = [[MetalRTXFacts alloc] init];
     facts.label = desc.label ?: desc.fragmentFunction.name ?: desc.vertexFunction.name;
+    facts.primaryTextureIndex = -1;
 
     classify_text(desc.label, facts);
     classify_text(desc.vertexFunction.name, facts);
     classify_text(desc.fragmentFunction.name, facts);
+    classify_reflection(reflection, facts);
 
-    if (desc.fragmentFunction) {
-        // Check captured library source attached by shader_texts_hook
-        id<MTLLibrary> lib = nil;
-        if ([desc.fragmentFunction respondsToSelector:@selector(label)]) {
-            classify_text(desc.fragmentFunction.label, facts);
-        }
-        (void)lib;
-    }
     objc_setAssociatedObject(pso, &kFactsKey, facts, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 

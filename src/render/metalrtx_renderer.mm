@@ -192,6 +192,9 @@ struct PostPipelineState {
     id<MTLTexture> bloomB = nil;
     id<MTLBuffer> histogramBuf = nil;
     id<MTLBuffer> exposureBuf = nil;
+    id<MTLBinaryArchive> binaryArchive = nil;
+    NSURL* archiveURL = nil;
+    BOOL archiveDirty = NO;
     MTLPixelFormat compositeFormat = MTLPixelFormatInvalid;
     NSUInteger w = 0;
     NSUInteger h = 0;
@@ -223,12 +226,46 @@ void ensure_postprocess(id<MTLDevice> device, NSUInteger w, NSUInteger h, MTLPix
         id<MTLFunction> kHist   = [lib newFunctionWithName:@"metalrtx_histogram"];
         id<MTLFunction> kAdapt  = [lib newFunctionWithName:@"metalrtx_adapt"];
 
+        if (!ps.binaryArchive && @available(iOS 14.0, *)) {
+            NSArray<NSString*>* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+            if (caches.count > 0) {
+                NSString* dir = [caches.firstObject stringByAppendingPathComponent:@"MetalRTX"];
+                [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+                ps.archiveURL = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"pipeline_cache.metallib"]];
+                MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
+                NSError* aerr = nil;
+                if ([[NSFileManager defaultManager] fileExistsAtPath:ps.archiveURL.path]) {
+                    ad.url = ps.archiveURL;
+                    ps.binaryArchive = [device newBinaryArchiveWithDescriptor:ad error:&aerr];
+                }
+                if (!ps.binaryArchive) {
+                    ad.url = nil;
+                    aerr = nil;
+                    ps.binaryArchive = [device newBinaryArchiveWithDescriptor:ad error:&aerr];
+                }
+            }
+        }
+
         auto make_rps = [&](id<MTLFunction> frag, MTLPixelFormat fmt) -> id<MTLRenderPipelineState> {
             MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
             d.vertexFunction = vCorner;
             d.fragmentFunction = frag;
             d.colorAttachments[0].pixelFormat = fmt;
-            return [device newRenderPipelineStateWithDescriptor:d error:&err];
+            if (@available(iOS 14.0, *)) {
+                if (ps.binaryArchive) {
+                    d.binaryArchives = @[ ps.binaryArchive ];
+                }
+            }
+            id<MTLRenderPipelineState> built = [device newRenderPipelineStateWithDescriptor:d error:&err];
+            if (@available(iOS 14.0, *)) {
+                if (built && ps.binaryArchive) {
+                    NSError* perr = nil;
+                    if ([ps.binaryArchive addRenderPipelineFunctionsWithDescriptor:d error:&perr]) {
+                        ps.archiveDirty = YES;
+                    }
+                }
+            }
+            return built;
         };
         ps.brightPso = make_rps(fBright, MTLPixelFormatRGBA16Float);
         ps.blurPso = make_rps(fBlur, MTLPixelFormatRGBA16Float);
@@ -236,6 +273,13 @@ void ensure_postprocess(id<MTLDevice> device, NSUInteger w, NSUInteger h, MTLPix
         ps.histPso = [device newComputePipelineStateWithFunction:kHist error:&err];
         ps.adaptPso = [device newComputePipelineStateWithFunction:kAdapt error:&err];
         ps.compositeFormat = drawableFormat;
+        if (@available(iOS 14.0, *)) {
+            if (ps.archiveDirty && ps.binaryArchive && ps.archiveURL) {
+                NSError* serr = nil;
+                [ps.binaryArchive serializeToURL:ps.archiveURL error:&serr];
+                ps.archiveDirty = NO;
+            }
+        }
 
         if (!ps.histogramBuf) {
             ps.histogramBuf = [device newBufferWithLength:256 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
@@ -270,6 +314,10 @@ void ensure_postprocess(id<MTLDevice> device, NSUInteger w, NSUInteger h, MTLPix
 void run_postprocess(id<MTLDevice> device,
                      id<MTLCommandBuffer> cmd,
                      id<MTLTexture> drawableTex) {
+    if (!drawableTex || drawableTex.textureType != MTLTextureType2D ||
+        drawableTex.sampleCount != 1 || drawableTex.framebufferOnly) {
+        return;
+    }
     ensure_postprocess(device, drawableTex.width, drawableTex.height, drawableTex.pixelFormat);
     auto& ps = post_state();
     if (!ps.compositePso || !ps.brightPso || !ps.blurPso || !ps.sceneCopy || !ps.bloomA || !ps.bloomB) {
@@ -581,7 +629,7 @@ void MetalRenderer::execute_frame_passes(id<MTLCommandBuffer> command_buffer,
         metalrtx_iris::CacheKeyBuilder ck;
         ck.update_string(spec->name);
         ck.update_string(frag.metal_msl_source);
-        id<MTLTexture> target = (pass.phase == metalrtx_iris::StagePhase::Final)
+        id<MTLTexture> target = (pass.phase == metalrtx_iris::StagePhase::Final || pass.color_outputs.empty())
             ? drawable_texture
             : colortex(pass.color_outputs[0], true);
         if (!target) continue;

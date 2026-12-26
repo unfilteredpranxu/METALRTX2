@@ -1,3 +1,4 @@
+#include "metalrtx/atlas_classifier.hpp"
 #include "metalrtx/cache_key.hpp"
 #include "metalrtx/debug_save.hpp"
 #include "metalrtx/glsl_preprocessor.hpp"
@@ -5,6 +6,7 @@
 #include "metalrtx/iris_pipeline.hpp"
 #include "metalrtx/iris_translate.hpp"
 #include "metalrtx/pack_math.hpp"
+#include "metalrtx/rain_fix.hpp"
 #include "metalrtx/shader_options.hpp"
 #include "metalrtx/zip_reader.hpp"
 #include <cassert>
@@ -333,6 +335,49 @@ void test_directives_uniforms_and_legacy_glsl() {
     assert(approx(u.gpu_uniforms().rainCamera[2], 0.3f));
 }
 
+void test_rain_fix_and_atlas_classifier() {
+    // Corner of 21x21 grid (dx=10.5, dz=10.5 -> dist ~14.85) MUST NOT produce negative alpha!
+    float corner_alpha = metalrtx_iris::compute_rain_corner_alpha(10.5f, 10.5f, 10.0f, 1.0f);
+    assert(corner_alpha >= 0.5f && corner_alpha <= 1.0f);
+    float center_alpha = metalrtx_iris::compute_rain_corner_alpha(0.0f, 0.0f, 10.0f, 1.0f);
+    assert(approx(center_alpha, 1.0f));
+
+    // Full [-64, +320] world height decode
+    assert(approx(metalrtx_iris::decode_rain_surface_y(0.0f), 320.0f));
+    assert(approx(metalrtx_iris::decode_rain_surface_y(1.0f), -64.0f));
+
+    std::string snippet = metalrtx_iris::build_fixed_rain_vertex_snippet();
+    assert(snippet.find("clamp(length(centre)") != std::string::npos);
+    assert(snippet.find("fract(") != std::string::npos);
+
+    // Water vs Nether portal heuristic
+    assert(metalrtx_iris::is_water_tint(0.2f, 0.4f, 0.8f, false) == true);
+    assert(metalrtx_iris::is_water_tint(0.6f, 0.1f, 0.8f, true) == false); // portal marked non-water
+
+    // 4x4 RGBA8 synthetic water tile
+    uint8_t water[4 * 4 * 4];
+    for (int i = 0; i < 16; ++i) {
+        water[i * 4 + 0] = 40;
+        water[i * 4 + 1] = 110;
+        water[i * 4 + 2] = 210;
+        water[i * 4 + 3] = 160;
+    }
+    auto wi = metalrtx_iris::classify_atlas_tile(water, 4, 4);
+    assert((wi.flags & metalrtx_iris::AtlasFlagTranslucent) != 0);
+    assert((wi.flags & metalrtx_iris::AtlasFlagWaterLike) != 0);
+
+    // 4x4 RGBA8 synthetic snow tile
+    uint8_t snow[4 * 4 * 4];
+    for (int i = 0; i < 16; ++i) {
+        snow[i * 4 + 0] = 245;
+        snow[i * 4 + 1] = 248;
+        snow[i * 4 + 2] = 250;
+        snow[i * 4 + 3] = 255;
+    }
+    auto si = metalrtx_iris::classify_atlas_tile(snow, 4, 4);
+    assert((si.flags & metalrtx_iris::AtlasFlagSnowy) != 0);
+}
+
 } // namespace
 
 int main() {
@@ -344,6 +389,7 @@ int main() {
     test_pipeline_translator_gles_debug();
     test_zip_pack_loader();
     test_directives_uniforms_and_legacy_glsl();
-    std::printf("All MetalRTX core + Iris engine + directives + uniforms + ZIP tests PASSED.\n");
+    test_rain_fix_and_atlas_classifier();
+    std::printf("All MetalRTX Milestone 2 tests PASSED.\n");
     return 0;
 }

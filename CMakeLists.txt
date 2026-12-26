@@ -20,6 +20,8 @@ add_library(metalrtx_core STATIC
     src/iris/zip_reader.cpp
     src/iris/glsl_preprocessor.cpp
     src/iris/iris_directives.cpp
+    src/iris/rain_fix.cpp
+    src/iris/atlas_classifier.cpp
     src/iris/iris_pipeline.cpp
     src/iris/iris_translate.cpp
     src/iris/iris_gles.cpp
