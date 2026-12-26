@@ -71,7 +71,11 @@ if(METALRTX_FETCH_UPSTREAM_SHADERS)
     if(TARGET SPIRV)
         target_link_libraries(metalrtx_core PUBLIC SPIRV)
     endif()
-    target_include_directories(metalrtx_core PUBLIC "${stb_SOURCE_DIR}")
+    target_include_directories(metalrtx_core PUBLIC
+        "${glslang_SOURCE_DIR}"
+        "${spirv_cross_SOURCE_DIR}"
+        "${stb_SOURCE_DIR}"
+    )
 endif()
 
 if(METALRTX_BUILD_TESTS)

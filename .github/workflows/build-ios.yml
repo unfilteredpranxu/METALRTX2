@@ -9,9 +9,9 @@ on:
       fetch_upstream_shaders:
         description: "Fetch and link upstream glslang, SPIRV-Cross, and stb_image"
         required: false
-        default: "false"
+        default: "true"
         type: choice
-        options: [ "false", "true" ]
+        options: [ "true", "false" ]
 
 jobs:
   test-core:
@@ -48,7 +48,7 @@ jobs:
 
       - name: Configure iOS ARM64 CMake (Xcode)
         run: |
-          FETCH_OPT="${{ github.event.inputs.fetch_upstream_shaders || 'false' }}"
+          FETCH_OPT="${{ github.event.inputs.fetch_upstream_shaders || 'true' }}"
           cmake -B build-ios -G Xcode \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
